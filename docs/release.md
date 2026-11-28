@@ -13,7 +13,9 @@ python -m unittest discover -s tests
 python tests/browser_acceptance.py http://127.0.0.1:8766/
 ```
 
-浏览器测试生成多实例、双采样率 FIFO 输入，验证拖拽、图例切换、时域与频域联动、锁宽滚轮及五种导出。使用 `--output 空目录` 可保留测试产物。单元测试覆盖时间单位、采样中断、重采样、FFT 幅值和 PSD 功率。
+浏览器测试生成多实例、双采样率 FIFO 输入，验证拖拽、图例切换、时域与频域联动、锁宽滚轮及五种导出。使用 `--output 空目录` 可保留测试产物。单元测试覆盖短选区自动 N、含缺口的逐段窗数加权、严格模式与同组参数协调，并核对 SciPy 的频率网格和谱值。浏览器用例直接框选约 2 秒，再切换 FFT、手动值与自动值，检查导出中的实际 N 和 Δf。
+
+可选的本地长窗回归需要设置 `IMU_HOVER_ULOG`（悬停原始文件）和 `IMU_REFERENCE_SPECTRUM`（旧版 spectrum.py），再运行上述单元测试。用例逐频点比较 30–60 秒选区的 FIFO 和 sensor_combined，使用严格模式、N=1024、50% 重叠。
 
 ## GitHub Pages
 

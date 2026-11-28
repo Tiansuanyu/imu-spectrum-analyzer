@@ -1,4 +1,4 @@
-"""Offline spectral estimates on one auditable continuous run per selection."""
+"""Spectral estimates with explicit sample support for each continuous run."""
 
 import numpy as np
 from scipy import signal
@@ -72,48 +72,37 @@ def welch_density(x, fs, length, overlap):
     return freq, total / count, count
 
 
-def estimate(track, start, end, method="welch", nperseg=1024, overlap=0.5):
-    if not np.isfinite([start, end, overlap]).all() or end <= start:
-        raise ValueError("分析时间必须为有限值，且起点小于终点")
-    if (
-        method not in ("fft", "welch")
-        or not 8 <= nperseg <= 1048576
-        or not 0 <= overlap < 1
-    ):
-        raise ValueError("无效的频谱参数")
-    t = track.t
-    ids = np.flatnonzero((t >= start) & (t <= end))
-    out = dict(
-        selected=len(ids),
-        used=0,
-        intervals=0,
-        windows=0,
-        notes=[],
-        fs=None,
-        used_range=None,
-        resampled=False,
-    )
-    if not ids.size:
-        return dict(out, error="选区内没有有效样本")
+def continuous_runs(track, start, end):
+    """Return source-array slices; a break or an excluded row always ends a run."""
+    ids = np.flatnonzero((track.t >= start) & (track.t <= end))
+    if not len(ids):
+        return []
     cut = np.flatnonzero((np.diff(ids) != 1) | np.isin(ids[1:], track.breaks)) + 1
-    edges = np.r_[0, cut, len(ids)]
-    pos = int(np.argmax(np.diff(edges)))
-    run = ids[edges[pos] : edges[pos + 1]]
-    out.update(intervals=len(edges) - 1, longest=len(run))
-    if cut.size:
-        out["notes"].append(f"选区被分为 {len(edges) - 1} 段，采用最长连续片段")
-    minimum = nperseg if method == "welch" else 8
-    if len(run) < minimum:
-        return dict(out, error=f"最长连续片段仅 {len(run)} 点，需要至少 {minimum} 点")
+    starts, ends = ids[np.r_[0, cut]], ids[np.r_[cut, len(ids)] - 1] + 1
+    return [slice(int(a), int(b)) for a, b in zip(starts, ends)]
+
+
+def automatic_length(lengths, overlap, strategy):
+    longest = max(lengths, default=0)
+    if strategy == "strict":
+        lengths = [longest]
+    n = 1024
+    while n > 8:
+        hop = n - int(n * overlap)
+        if sum(1 + (size - n) // hop for size in lengths if size >= n) >= 2:
+            break
+        n //= 2
+    return n
+
+
+def segment_spectrum(track, run, method, n, overlap):
+    t = track.t[run]
     x = track.xyz[run].astype(float)
-    t = t[run]
     fs = (len(t) - 1) / (t[-1] - t[0])
-    out.update(fs=fs, used=len(t), used_range=[t[0], t[-1]])
-    uniform = np.linspace(t[0], t[-1], len(t))
-    if np.max(abs(t - uniform)) * fs > 1e-5:
-        x = np.column_stack([np.interp(uniform, t, y) for y in x.T])
-        out["resampled"] = True
-        out["notes"].append("连续片段内已线性重采样")
+    grid = np.linspace(t[0], t[-1], len(t))
+    resampled = bool(np.max(abs(t - grid)) * fs > 1e-5)
+    if resampled:
+        x = np.column_stack([np.interp(grid, t, y) for y in x.T])
     if method == "fft":
         window = signal.windows.hann(len(t), sym=False)
         values = (
@@ -122,15 +111,119 @@ def estimate(track, start, end, method="welch", nperseg=1024, overlap=0.5):
         )
         values[1 : (-1 if len(t) % 2 == 0 else None)] *= 2
         freq = np.fft.rfftfreq(len(t), 1 / fs)
-        out["windows"] = 1
+        windows, used = 1, len(t)
     else:
-        noverlap = int(nperseg * overlap)
-        freq, values, out["windows"] = welch_density(x, fs, nperseg, noverlap)
-        # scipy discards a trailing partial Welch window. Report actual support.
-        used = nperseg + (out["windows"] - 1) * (nperseg - noverlap)
-        out.update(used=used, used_range=[uniform[0], uniform[used - 1]])
-        if out["windows"] == 1:
-            out["notes"].append("仅 1 个 Welch 窗，估计方差较大")
+        noverlap = int(n * overlap)
+        freq, values, windows = welch_density(x, fs, n, noverlap)
+        used = n + (windows - 1) * (n - noverlap)
+    support = dict(
+        start=grid[0],
+        end=grid[used - 1],
+        used=used,
+        fs=fs,
+        windows=windows,
+        resampled=resampled,
+    )
+    return freq, values, support
+
+
+def estimate(
+    track, start, end, method="welch", nperseg=1024, overlap=0.5, strategy="strict"
+):
+    if not np.isfinite([start, end, overlap]).all() or end <= start:
+        raise ValueError("分析时间必须为有限值，且起点小于终点")
+    if (
+        method not in ("fft", "welch")
+        or strategy not in ("standard", "strict")
+        or not 0 <= overlap < 1
+    ):
+        raise ValueError("无效的频谱参数")
+    runs = continuous_runs(track, start, end)
+    lengths = [r.stop - r.start for r in runs]
+    longest = max(lengths, default=0)
+    n = nperseg
+    if method == "welch":
+        if n == "auto":
+            n = automatic_length(lengths, overlap, strategy)
+        if not isinstance(n, int) or not 8 <= n <= 1048576:
+            raise ValueError("无效的 Welch 分段长度")
+    minimum = n if method == "welch" else 8
+    out = dict(
+        selected=sum(lengths),
+        longest=longest,
+        intervals=len(runs),
+        used=0,
+        segments=[],
+        used_segments=0,
+        used_duration=0.0,
+        windows=0,
+        notes=[],
+        fs=None,
+        used_range=None,
+        resampled=False,
+        nperseg=n if method == "welch" else None,
+    )
+    if not runs:
+        return dict(
+            out, error=f"选区 {end - start:.2f} s 内没有有效样本，请调整时间范围。"
+        )
+    if longest < minimum:
+        need = f"当前 N={n}" if method == "welch" else "FFT"
+        return dict(
+            out,
+            error=(
+                f"选区 {end - start:.2f} s，共 {sum(lengths)} 点，最长连续段 {longest} 点。"
+                f"{need} 需要至少 {minimum} 点。"
+                + (
+                    "可试自动分段，或延长选区。"
+                    if method == "welch" and n > 8 and longest >= 8
+                    else "请延长选区或检查数据缺口。"
+                )
+            ),
+        )
+    if method == "fft" or strategy == "strict":
+        candidates = [runs[lengths.index(longest)]]
+    else:
+        candidates = [r for r, size in zip(runs, lengths) if size >= n]
+
+    # Each segment uses its own measured clock. Average densities at common
+    # frequencies, never extrapolating beyond the slowest segment's last bin.
+    rates = [
+        (r.stop - r.start - 1) / (track.t[r.stop - 1] - track.t[r.start])
+        for r in candidates
+    ]
+    if len(candidates) > 1:
+        freq = np.fft.rfftfreq(n, 1 / max(rates))
+        ceiling = (n // 2) * min(rates) / n
+        freq = freq[freq <= ceiling + 32 * np.finfo(float).eps * max(rates)]
+        values = np.zeros((len(freq), 3))
+    for run in candidates:
+        f, power, part = segment_spectrum(track, run, method, n, overlap)
+        if len(candidates) == 1:
+            freq, values = f, power
+        else:
+            for axis in range(3):
+                values[:, axis] += part["windows"] * np.interp(freq, f, power[:, axis])
+        out["segments"].append(part)
+        out["windows"] += part["windows"]
+        out["used"] += part["used"]
+        out["used_duration"] += part["end"] - part["start"]
+        out["resampled"] |= part["resampled"]
+    if len(candidates) > 1:
+        values /= out["windows"]
+    parts = out["segments"]
+    out.update(
+        used_segments=len(parts),
+        fs=max(rates),
+        fs_min=min(rates),
+        used_range=[min(p["start"] for p in parts), max(p["end"] for p in parts)],
+    )
+    if len(parts) < len(runs):
+        out["notes"].append(f"未采用其余 {len(runs) - len(parts)} 段")
+    if out["resampled"]:
+        out["notes"].append("连续段内已线性重采样")
+    if method == "welch" and out["windows"] == 1:
+        out["notes"].append("仅 1 个 Welch 窗，谱估计稳定性有限")
     return dict(out, freq=freq.tolist(), values=values.T.tolist(), df=float(freq[1]))
 
 

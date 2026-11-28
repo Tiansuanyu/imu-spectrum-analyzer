@@ -151,6 +151,9 @@ function waveUpdate() {
     ch.setOption(opt, { replaceMerge: ["series", "graphic"] });
   }
 }
+function frequencyLimit(result) {
+  return result.used_segments > 1 ? result.freq.at(-1) : result.fs / 2;
+}
 function finiteRange(i) {
   const kind = i < 3 ? "gyro" : "accel";
   const candidates = state.rows.filter(
@@ -158,7 +161,7 @@ function finiteRange(i) {
   );
   const limits = candidates.map(
     (row) =>
-      row.result.fs / 2 ||
+      frequencyLimit(row.result) ||
       (row.track.quality.reference_dt
         ? 0.5 / row.track.quality.reference_dt
         : 0),
@@ -285,7 +288,7 @@ function specUpdate(i) {
           top: "middle",
           style: {
             text: rows.some((r) => r.result.error)
-              ? "连续样本不足 / 无可用频谱"
+              ? "当前选区无可用频谱（见上方说明）"
               : "暂无频谱",
             fill: "#607a7d",
           },

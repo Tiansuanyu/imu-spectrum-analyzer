@@ -508,3 +508,6 @@ td {
 
 footer { text-align: center; padding: 0 1rem 1.5rem; }
 footer a { color: #526e73; font-size: .875rem; }
+
+.controls label[hidden] { display: none; }
+#support { white-space: pre-line; line-height: 1.6; }

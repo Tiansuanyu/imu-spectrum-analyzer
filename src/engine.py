@@ -6,7 +6,7 @@ from functools import lru_cache
 from pathlib import Path
 
 from imu_io import read_file
-from spectrum import estimate, peak_stats, waveform
+from spectrum import automatic_length, continuous_runs, estimate, peak_stats, waveform
 
 recordings = {}
 
@@ -44,23 +44,48 @@ def wave(file_id, key, bounds):
 
 
 @lru_cache(maxsize=16)
-def cached_estimate(file_id, key, start, end, method, length, overlap):
-    return estimate(get_track(file_id, key), start, end, method, length, overlap)
+def cached_estimate(file_id, key, start, end, method, length, overlap, strategy):
+    return estimate(
+        get_track(file_id, key), start, end, method, length, overlap, strategy
+    )
+
+
+@lru_cache(maxsize=32)
+def preferred_length(file_id, key, start, end, overlap, strategy):
+    runs = continuous_runs(get_track(file_id, key), start, end)
+    lengths = [r.stop - r.start for r in runs]
+    if max(lengths, default=0) >= 8:
+        return automatic_length(lengths, overlap, strategy)
+    return None
 
 
 def spectrum(params):
     p = json.loads(params)
     rows = []
+    strategy = p.get("strategy", "strict")
+    requests = []
+    common = {}
     for item in p["channels"]:
-        offset = item.get("offset", 0)
+        track = get_track(item["id"], item["key"])
+        start = p["start"] - item.get("offset", 0)
+        end = p["end"] - item.get("offset", 0)
+        requests.append((item, track.kind, start, end))
+        if p["method"] == "welch" and p["nperseg"] == "auto":
+            n = preferred_length(
+                item["id"], item["key"], start, end, p["overlap"], strategy
+            )
+            if n is not None:
+                common[track.kind] = min(n, common.get(track.kind, n))
+    for item, kind, start, end in requests:
         result = cached_estimate(
             item["id"],
             item["key"],
-            p["start"] - offset,
-            p["end"] - offset,
+            start,
+            end,
             p["method"],
-            p["nperseg"],
+            common.get(kind, p["nperseg"]),
             p["overlap"],
+            strategy,
         )
         peaks = [
             peak_stats(result["freq"], axis, p["target"], p["radius"], p["method"])

@@ -12,6 +12,13 @@ with sync_playwright() as pw:
         "state.rows.length === 6 && state.rows.every(r => r.result.windows > 0)",
         timeout=120000,
     )
+    page.fill("#start", "1")
+    page.fill("#end", "3")
+    page.click("#applyTime")
+    page.wait_for_function(
+        "!busy && state.params?.start === 1 && state.params?.end === 3 && "
+        "state.rows.every(r => r.result.nperseg === 512 && r.result.windows === 2)"
+    )
     page.click('[data-band="80,130"]')
     assert page.locator(".range").all_text_contents() == ["80–130 Hz"] * 6
     print(

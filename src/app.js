@@ -190,11 +190,18 @@ async function loadWaves(refine = false) {
   }
 }
 function readParams() {
+  const length = $("lengthMode").value;
   return {
     start: state.time[0],
     end: state.time[1],
     method: $("method").value,
-    nperseg: $("nperseg").valueAsNumber,
+    nperseg:
+      length === "auto"
+        ? "auto"
+        : length === "custom"
+          ? $("nperseg").valueAsNumber
+          : Number(length),
+    strategy: $("method").value === "fft" ? "strict" : $("strategy").value,
     overlap: Number($("overlap").value),
     target: $("target").valueAsNumber,
     radius: $("radius").valueAsNumber,
@@ -221,9 +228,11 @@ async function calculate() {
   $("specmeta").textContent = "计算中…";
   try {
     if (
-      !Number.isInteger(p.nperseg) ||
-      p.nperseg < 8 ||
-      p.nperseg > 1048576 ||
+      (p.method === "welch" &&
+        p.nperseg !== "auto" &&
+        (!Number.isInteger(p.nperseg) ||
+          p.nperseg < 8 ||
+          p.nperseg > 1048576)) ||
       !Number.isFinite(p.target) ||
       p.target < 0 ||
       !(p.radius > 0)
@@ -231,7 +240,11 @@ async function calculate() {
       throw Error("请检查分段长度、目标频率与搜索半宽");
     const rows = await runTask("spectrum", {
       ...p,
-      channels: channels.map(({ds, track}) => ({id: ds.id, key: track.key, offset: ds.offset})),
+      channels: channels.map(({ ds, track }) => ({
+        id: ds.id,
+        key: track.key,
+        offset: ds.offset,
+      })),
     });
     if (v !== analysisVersion) return;
     state.rows = rows.map((r, i) => ({ ...r, ...channels[i] }));
@@ -271,6 +284,28 @@ function legend() {
     }),
   );
 }
+function sameSupport(row, reference) {
+  const a = row.result,
+    b = reference.result;
+  if (
+    a.nperseg !== b.nperseg ||
+    a.freq.length !== b.freq.length ||
+    Math.abs(a.df - b.df) > b.df * 1e-3 ||
+    a.segments.length !== b.segments.length
+  )
+    return false;
+  const offset = row.ds.offset - reference.ds.offset;
+  return a.segments.every((part, i) => {
+    const other = b.segments[i];
+    return (
+      part.windows === other.windows &&
+      part.used === other.used &&
+      Math.abs(part.fs - other.fs) <= other.fs * 1e-3 &&
+      Math.abs(part.start + offset - other.start) <= 1 / other.fs &&
+      Math.abs(part.end + offset - other.end) <= 1 / other.fs
+    );
+  });
+}
 function warnings() {
   const visible = state.sets.filter((s) => !s.hidden);
   const msgs = visible.flatMap((s) =>
@@ -292,52 +327,32 @@ function warnings() {
     )
       msgs.push(kind + " 单位不一致或未声明，幅值与 PSD 不宜直接比较。");
     const good = rows.filter((r) => r.result.freq);
-    if (good.length > 1) {
-      const a = good[0];
-      if (
-        good.some(
-          (r) =>
-            Math.abs(r.result.fs - a.result.fs) / a.result.fs > 0.001 ||
-            r.result.used !== a.result.used ||
-            r.result.used_range.some(
-              (t, k) =>
-                Math.abs(
-                  t + r.ds.offset - a.result.used_range[k] - a.ds.offset,
-                ) >
-                1 / a.result.fs,
-            ),
-        )
-      )
-        msgs.push(
-          kind + " 的采样率、有效窗口或时段不同，不能作严格同条件消融。",
-        );
-    }
+    if (good.length && visible.length > good.length)
+      msgs.push(kind + " 仅部分方案有频谱，比较不完整。");
+    if (good.length > 1 && good.some((r) => !sameSupport(r, good[0])))
+      msgs.push(
+        kind +
+          " 的分段长度、频率网格或有效采样时段不同，不能作严格同条件消融。",
+      );
     for (const r of rows) {
       if (r.result.error)
         msgs.push(r.ds.label + " · " + kind + "：" + r.result.error);
-      else if (r.result.intervals > 1)
+      else if (state.params.method === "welch" && r.result.windows === 1)
         msgs.push(
-          r.ds.label +
-            " · " +
-            kind +
-            "：仅使用最长连续段，" +
-            r.result.used +
-            " / " +
-            r.result.selected +
-            " 点。",
+          r.ds.label + " · " + kind + "：仅 1 个 Welch 窗，谱估计稳定性有限。",
         );
       if (
         r.result.freq &&
         state.ranges
           .slice(kind === "gyro" ? 0 : 3, kind === "gyro" ? 3 : 6)
-          .some((v) => v[1] > r.result.fs / 2 + 0.0001)
+          .some((v) => v[1] > frequencyLimit(r.result) + 0.0001)
       )
         msgs.push(
           r.ds.label +
             " · " +
             kind +
             " 仅覆盖到 " +
-            fmt(r.result.fs / 2) +
+            fmt(frequencyLimit(r.result)) +
             " Hz。",
         );
     }
@@ -349,20 +364,54 @@ function renderWarnings() {
 }
 function refreshResults() {
   const p = state.params;
+  const visible = state.rows.filter((r) => !r.ds.hidden && r.result.freq);
+  const ns = [...new Set(visible.map((r) => r.result.nperseg))];
+  const lengthText =
+    p?.nperseg === "auto"
+      ? "自动" + (ns.length ? " N=" + ns.join("/") : "")
+      : "N=" + p?.nperseg;
   $("specmeta").textContent = p
     ? (p.method === "fft"
-        ? "FFT 幅值谱 · Hann"
-        : "Welch PSD · Hann · N = " +
-          p.nperseg +
+        ? "FFT 幅值谱 · Hann · 最长连续段"
+        : "Welch PSD · " +
+          lengthText +
           " · 重叠 " +
           fmt(p.overlap * 100) +
-          "%") +
-      "  |  " +
-      fmt(p.start, 4) +
-      "–" +
-      fmt(p.end, 4) +
+          "% · " +
+          (p.strategy === "strict" ? "严格分析" : "标准分析")) +
+      "  |  选区 " +
+      (p.end - p.start).toFixed(2) +
       " s"
     : "暂无计算结果";
+  const summaries = new Map();
+  for (const r of visible) {
+    const v = r.result;
+    const stats =
+      (p.method === "welch" ? "N=" + v.nperseg + " · " : "") +
+      "选中 " +
+      v.selected +
+      " 点 · 实用 " +
+      v.used +
+      " 点 / " +
+      fmt(v.used_duration, 3) +
+      " s · 采用 " +
+      v.used_segments +
+      "/" +
+      v.intervals +
+      " 段" +
+      (p.method === "welch" ? " · " + v.windows + " 窗" : "") +
+      " · Δf " +
+      fmt(v.df, 3) +
+      " Hz · " +
+      (v.resampled ? "已重采样" : "原采样");
+    if (!summaries.has(stats)) summaries.set(stats, []);
+    summaries.get(stats).push(r.ds.label + " " + r.track.kind);
+  }
+  $("support").textContent = [...summaries]
+    .map(([stats, labels]) =>
+      summaries.size === 1 ? stats : labels.join(" / ") + "：" + stats,
+    )
+    .join("\n");
   $("peakmeta").textContent = p
     ? "目标 " +
       fmt(p.target) +
@@ -405,9 +454,10 @@ function renderTables() {
     [
       "数据集 / 通道",
       "选区样本",
-      "连续段数",
+      "采用段 / 总段",
+      "实际 N",
       "实际使用点",
-      "比较时间 / s",
+      "使用时段外界 / s",
       "实际 Hz",
       "Δf / Hz",
       "FFT / Welch 窗数",
@@ -416,10 +466,11 @@ function renderTables() {
     state.rows.map((r) => [
       r.ds.label + " / " + r.track.kind,
       r.result.selected,
-      r.result.intervals,
+      r.result.used_segments + " / " + r.result.intervals,
+      r.result.nperseg ?? "—",
       r.result.used,
       r.result.used_range?.map((v) => fmt(v + r.ds.offset, 5)).join("–"),
-      fmt(r.result.fs, 4),
+      r.result.fs_min < r.result.fs ? fmt(r.result.fs_min, 4) + "–" + fmt(r.result.fs, 4) : fmt(r.result.fs, 4),
       fmt(r.result.df, 5),
       r.result.windows,
       [...r.result.notes, r.result.error].filter(Boolean).join(" · ") ||
@@ -540,6 +591,7 @@ function exportCsv(peak) {
     "view_hi_hz",
     "linear_unit",
     "display_scale",
+    "strategy", "length_mode", "used_segments", "used_duration_s", "df_hz", "min_segment_fs_hz",
   ];
   const extra = peak
     ? [
@@ -578,11 +630,13 @@ function exportCsv(peak) {
           v.fs,
           p.method,
           "Hann",
-          p.method === "welch" ? p.nperseg : "",
+          p.method === "welch" ? v.nperseg : "",
           p.method === "welch" ? p.overlap : "",
           ...state.ranges[i],
           measure(r.track.unit, p.method),
           $("scale").value,
+          p.strategy, p.method === "fft" ? "" : p.nperseg === "auto" ? "auto" : "manual",
+          v.used_segments, v.used_duration, v.df, v.fs_min,
         ]
           .map(csvCell)
           .join(",") + ",";
@@ -683,11 +737,12 @@ async function exportFigure(type) {
       r.track.device +
       " · " +
       fmt(r.result.fs, 4) +
-      " Hz · 有效文件时段 " +
+      " Hz · 时段外界 " +
       (r.result.used_range?.map((v) => fmt(v, 4)).join("–") || "—") +
       " s · 使用 " +
       r.result.used +
-      " 点 · Δf " +
+      " 点 · " + r.result.used_segments + " 段 · " +
+      (p.method === "welch" ? "N=" + r.result.nperseg + " · " + r.result.windows + " 窗 · " : "") + "Δf " +
       fmt(r.result.df, 4) +
       " Hz · 偏移 " +
       r.ds.offset +
@@ -861,10 +916,11 @@ function init() {
     $(id).onkeydown = (e) => {
       if (e.key === "Enter") $("applyTime").click();
     };
-  for (const id of ["method", "nperseg", "overlap", "target", "radius"])
+  for (const id of ["method", "lengthMode", "nperseg", "strategy", "overlap", "target", "radius"])
     $(id).onchange = () => {
-      $("nperseg").disabled = $("overlap").disabled =
-        $("method").value === "fft";
+      const fft = $("method").value === "fft";
+      $("lengthMode").disabled = $("overlap").disabled = $("strategy").disabled = fft;
+      $("customLength").hidden = fft || $("lengthMode").value !== "custom";
       calculate();
     };
   $("scale").onchange = () => specCharts.forEach((_, i) => specUpdate(i));

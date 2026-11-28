@@ -170,6 +170,9 @@ def check_browser(root, output):
                 return post.call(this, message, ...args);
             };""")
         page.goto(root)
+        page.get_by_text("文本导入设置", exact=True).click()
+        page.select_option("#gu", "rad/s")
+        page.select_option("#au", "m/s²")
         drop(
             page,
             sorted((Path(__file__).resolve().parents[1] / "examples").glob("*.csv")),
@@ -177,6 +180,35 @@ def check_browser(root, output):
         wait_ready(page)
         expect(page.locator("#legend button")).to_have_count(3)
         assert page.evaluate("specCharts.every(c=>c.getOption().series.length===3)")
+        # Brush ~2 s of 400 Hz data and use the result without pressing Apply.
+        drag(page, "#wgyro", 0.125, 0.375)
+        wait_ready(page)
+        assert page.evaluate("Math.abs(state.time[1]-state.time[0]-2)<0.03")
+        expect(page.locator("#specmeta")).to_contain_text("自动 N=512")
+        expect(page.locator("#support")).to_contain_text("2 窗")
+        assert page.evaluate(
+            "state.rows.every(r=>r.result.nperseg===512 && Math.abs(r.result.df-400/512)<1e-6)"
+        )
+        page.select_option("#lengthMode", "1024")
+        wait_ready(page)
+        expect(page.locator("#warnings")).to_contain_text("当前 N=1024")
+        page.select_option("#method", "fft")
+        wait_ready(page)
+        assert page.evaluate(
+            "state.rows.every(r=>r.result.used===r.result.selected && r.result.freq.length===Math.floor(r.result.used/2)+1)"
+        )
+        page.select_option("#method", "welch")
+        page.select_option("#lengthMode", "custom")
+        page.fill("#nperseg", "255")
+        page.locator("#nperseg").press("Tab")
+        wait_ready(page)
+        assert page.evaluate("state.rows.every(r=>r.result.nperseg===255)")
+        page.select_option("#strategy", "strict")
+        wait_ready(page)
+        expect(page.locator("#specmeta")).to_contain_text("严格分析")
+        page.select_option("#strategy", "standard")
+        page.select_option("#lengthMode", "auto")
+        wait_ready(page)
         page.locator("#rename").fill("Baseline")
         page.locator("#rename").press("Tab")
         expect(page.locator("#legend button").first).to_have_text("Baseline")
@@ -211,11 +243,13 @@ def check_browser(root, output):
         page.check("#sync")
         page.check("#locked")
         page.click('[data-band="80,130"]')
-        drag(page, "#waccel", 0.12, 0.86)
+        drag(page, "#waccel", 0.12, 0.37)
         wait_ready(page)
         assert page.evaluate(
             "state.time[0]>.8 && state.time[1]<7 && Object.values(waveCharts).every(c=>c.getOption().series[3].markArea.data[0][0].xAxis===state.time[0])"
         )
+        expect(page.locator("#specmeta")).to_contain_text("自动 N=512")
+        page.locator("#spectra").screenshot(path=str(output / "short-event.png"))
         before_zoom = page.evaluate("window.spectrumRequests")
         selected_time = page.evaluate("state.time")
         page.mouse.move(*point(page, "#wgyro", 0.5))
@@ -248,7 +282,12 @@ def check_browser(root, output):
             and len({r["dataset"] for r in bins}) == 2
         )
         assert all(
-            80 <= float(r["frequency_hz"]) <= 130 and r["window"] == "Hann"
+            80 <= float(r["frequency_hz"]) <= 130
+            and r["window"] == "Hann"
+            and r["length_mode"] == "auto"
+            and int(r["nperseg"]) == 512
+            and int(r["windows"]) == 2
+            and abs(float(r["df_hz"]) - 400 / 512) < 1e-6
             for r in bins
         )
         with (output / "peaks.csv").open(encoding="utf-8-sig") as f:
@@ -275,6 +314,8 @@ def check_browser(root, output):
         fixture = output / "multi-instance.ulg"
         fixture.write_bytes(fifo_ulog())
         drop(page, [fixture])
+        wait_ready(page)
+        page.select_option("#lengthMode", "1024")
         wait_ready(page)
         expect(page.locator("#warnings")).to_contain_text("需要至少")
         options = page.locator("#gyro option").all_text_contents()

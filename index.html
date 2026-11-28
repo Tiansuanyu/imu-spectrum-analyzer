@@ -160,12 +160,18 @@
                 <option value="fft">单边 FFT 幅值</option>
               </select></label
             ><label
-              >分段长度<input
-                id="nperseg"
-                type="number"
-                min="8"
-                step="1"
-                value="1024" /></label
+              >Welch 分段长度<select id="lengthMode">
+                <option value="auto" selected>自动（推荐）</option>
+                <option>128</option><option>256</option><option>512</option>
+                <option>1024</option><option>2048</option>
+                <option value="custom">自定义</option>
+              </select></label
+            ><label id="customLength" hidden>自定义 N<input id="nperseg" type="number"
+                min="8" max="1048576" step="1" value="1024" /></label
+            ><label>连续段策略<select id="strategy">
+                <option value="standard">标准分析</option>
+                <option value="strict">严格分析</option>
+              </select></label
             ><label
               >重叠比例<select id="overlap">
                 <option value="0">0%</option>
@@ -239,6 +245,7 @@
           </div>
         </div>
         <div id="legend" class="legend"></div>
+        <div id="support" class="meta"></div>
         <div id="warnings" class="notes"></div>
         <div id="grid"></div>
         <details class="panel detail">
