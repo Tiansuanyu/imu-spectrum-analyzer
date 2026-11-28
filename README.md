@@ -1,4 +1,6 @@
-# [在线使用 IMU Spectrum Analyzer](https://tiansuanyu.github.io/imu-spectrum-analyzer/)
+# IMU Spectrum Analyzer
+
+> 🌐 **在线使用：[tiansuanyu.github.io/imu-spectrum-analyzer](https://tiansuanyu.github.io/imu-spectrum-analyzer/)**
 
 在浏览器中打开 PX4 ULog 或七列 IMU 文本，框选一段时间，查看三轴陀螺仪和三轴加速度计的 FFT、Welch 功率谱密度，并叠加多组实验结果。
 
