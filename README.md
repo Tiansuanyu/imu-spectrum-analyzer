@@ -2,7 +2,7 @@
 
 在浏览器中打开 PX4 ULog 或七列 IMU 文本，框选一段时间，查看三轴陀螺仪和三轴加速度计的 FFT、Welch 功率谱密度，并叠加多组实验结果。
 
-**使用入口**　当前可用的是下方的本地静态预览。GitHub Pages 发布后将在这里提供在线链接。
+**[打开在线频谱分析工具](https://tiansuanyu.github.io/imu-spectrum-analyzer/)**
 
 ## 三步使用
 
