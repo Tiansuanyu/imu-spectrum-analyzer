@@ -52,6 +52,7 @@ def main():
             copy2(asset, runtime)
     sources = [
         "index.html",
+        "LICENSE",
         "THIRD-PARTY.txt",
         "src/style.css",
         "src/app.js",

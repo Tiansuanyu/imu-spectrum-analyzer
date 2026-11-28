@@ -57,3 +57,7 @@ python3 -m http.server 8766 --bind 127.0.0.1 --directory dist
 ## 贡献
 
 欢迎通过 Issues 反馈问题，或提交带有复现步骤和测试的 Pull Request。复现时请使用可公开的最小样本。[测试与发布说明](docs/release.md)
+
+## 许可证
+
+项目代码采用 [MIT 许可证](LICENSE)。依赖的版权与许可见[第三方软件声明](THIRD-PARTY.txt)。

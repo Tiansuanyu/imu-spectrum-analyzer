@@ -1,6 +1,7 @@
 {
   "name": "imu-spectrum-analyzer",
   "version": "0.1.0",
+  "license": "MIT",
   "private": true,
   "scripts": {
     "build": "python3 scripts/build.py",
