@@ -1,0 +1,272 @@
+<!doctype html>
+<html lang="zh-CN">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width,initial-scale=1" />
+    <title>IMU Spectrum Analyzer</title>
+    <link rel="stylesheet" href="./src/style.css" />
+    <script defer src="./src/vendor/echarts.min.js"></script>
+    <script defer src="./src/charts.js"></script>
+    <script defer src="./src/client.js"></script>
+    <script defer src="./src/app.js"></script>
+  </head>
+  <body>
+    <header>
+      <div class="bar">
+        <div class="brand">
+          <i class="glyph" aria-hidden="true"
+            ><b></b><b></b><b></b><b></b><b></b></i
+          >IMU Spectrum Analyzer
+        </div>
+        <nav>
+          <a href="#source">数据源</a><a href="#waveform">时域</a
+          ><a href="#spectra">频谱</a><a href="#peaks">峰值</a>
+        </nav>
+        <span class="local">本地分析</span>
+      </div>
+    </header>
+    <main>
+      <section id="source">
+        <div class="title">
+          <div>
+            <h1>IMU 频谱分析</h1>
+            <p>导入离线记录，选择时间窗口，比较六轴振动频谱。</p>
+          </div>
+          <button id="demo">载入模拟示例</button>
+        </div>
+        <div class="sourcegrid">
+          <div class="panel upload">
+            <label id="drop" for="files" tabindex="0"
+              ><span class="uploadicon">⇧</span
+              ><strong>拖拽 ULog / CSV / TXT 文件到这里</strong
+              ><span>或点击选择文件 · 支持多文件</span></label
+            ><input
+              type="file"
+              id="files"
+              accept=".ulg,.csv,.txt"
+              multiple
+              hidden
+            />
+            <details>
+              <summary>文本导入设置</summary>
+              <div class="controls">
+                <label
+                  >时间单位<select id="tu">
+                    <option value="auto">自动判断</option>
+                    <option>s</option>
+                    <option>ms</option>
+                    <option>us</option>
+                    <option>ns</option>
+                  </select></label
+                ><label
+                  >Gyro 单位<select id="gu">
+                    <option>UNKNOWN</option>
+                    <option>rad/s</option>
+                    <option>deg/s</option>
+                  </select></label
+                ><label
+                  >Accel 单位<select id="au">
+                    <option>UNKNOWN</option>
+                    <option>m/s²</option>
+                    <option>g</option>
+                  </select></label
+                >
+              </div>
+            </details>
+          </div>
+          <div class="panel sources">
+            <div class="sectionhead">
+              <h2>数据源</h2>
+              <span id="count" class="meta">0 个文件</span>
+            </div>
+            <div class="controls">
+              <label>当前数据集<select id="active" disabled></select></label
+              ><label>方案名称<input id="rename" disabled /></label>
+            </div>
+            <div class="controls">
+              <label
+                >Gyro · Topic / 实例<select id="gyro" disabled></select></label
+              ><label
+                >Accel · Topic / 实例<select id="accel" disabled></select
+              ></label>
+            </div>
+            <label
+              >对齐偏移 Δ / s
+              <input
+                id="offset"
+                type="number"
+                step="any"
+                value="0"
+                style="width: 80px"
+                disabled
+            /></label>
+            <span class="meta">比较时间 = 文件相对时间 + Δ</span>
+            <div id="rates" class="meta"></div>
+            <div id="summary" class="meta">导入文件后可选择数据通道。</div>
+          </div>
+        </div>
+        <div id="status" role="status"></div>
+        <details id="diagnostics" class="panel detail">
+          <summary>数据完整性与时钟来源</summary>
+          <div id="quality"></div>
+        </details>
+      </section>
+      <section id="waveform">
+        <div class="sectionhead">
+          <div>
+            <h2>时域波形</h2>
+            <p id="timemeta">Accelerometer / Gyroscope</p>
+          </div>
+          <div class="switches">
+            <button id="timeBrush" aria-pressed="true">框选时间</button
+            ><button id="timePan" aria-pressed="false">拖动平移</button
+            ><button id="timeReset">全时域</button>
+          </div>
+        </div>
+        <div class="panel wavepanel">
+          <div class="timecontrol">
+            <span>分析窗口</span
+            ><label
+              >起点
+              <input type="number" id="start" step="any" value="0" /> s</label
+            ><label
+              >终点
+              <input type="number" id="end" step="any" value="8" /> s</label
+            ><button id="applyTime">应用</button
+            ><span class="meta"
+              >滚轮缩放 · 绿色为选区 · 琥珀色为最大十处缺口</span
+            >
+          </div>
+          <div class="wave" id="waccel"></div>
+          <div class="wave" id="wgyro"></div>
+        </div>
+      </section>
+      <section id="spectra">
+        <div class="sectionhead">
+          <div>
+            <h2>六轴频谱</h2>
+            <p id="specmeta">Welch 功率谱密度</p>
+          </div>
+          <div class="switches">
+            <button id="png">导出 PNG</button><button id="svg">SVG</button
+            ><button id="csv">频谱 CSV</button>
+          </div>
+        </div>
+        <div class="panel settings">
+          <div class="controls">
+            <label
+              >计算方法<select id="method">
+                <option value="welch">Welch PSD</option>
+                <option value="fft">单边 FFT 幅值</option>
+              </select></label
+            ><label
+              >分段长度<input
+                id="nperseg"
+                type="number"
+                min="8"
+                step="1"
+                value="1024" /></label
+            ><label
+              >重叠比例<select id="overlap">
+                <option value="0">0%</option>
+                <option value=".25">25%</option>
+                <option value=".5" selected>50%</option>
+                <option value=".75">75%</option>
+              </select></label
+            ><label
+              >纵轴<select id="scale">
+                <option value="db">dB</option>
+                <option value="linear">线性</option>
+              </select></label
+            ><label
+              >目标频率 / Hz<input
+                id="target"
+                type="number"
+                step="any"
+                min="0"
+                value="108.5" /></label
+            ><label
+              >搜索半宽 / Hz<input
+                id="radius"
+                type="number"
+                step="any"
+                min=".001"
+                value="3"
+            /></label>
+          </div>
+          <div class="freqcontrols">
+            <div class="presets" id="presets">
+              <button data-band="full">全频段</button
+              ><button data-band="0,50">0–50 Hz</button
+              ><button data-band="80,130">80–130 Hz</button
+              ><button data-band="450,550">450–550 Hz</button>
+            </div>
+            <div class="manual">
+              <input
+                aria-label="起始频率 Hz"
+                id="lo"
+                type="number"
+                step="any"
+                value="0"
+              />
+              –
+              <input
+                aria-label="结束频率 Hz"
+                id="hi"
+                type="number"
+                step="any"
+                value="200"
+              />
+              Hz <button id="applyFreq">应用频段</button>
+            </div>
+          </div>
+          <div class="switches optionline">
+            <label><input id="locked" type="checkbox" checked /> 锁定频宽</label
+            ><label
+              >滚轮步长
+              <select id="step">
+                <option>1</option>
+                <option selected>5</option>
+                <option>10</option>
+              </select>
+              Hz</label
+            ><label
+              ><input id="sync" type="checkbox" checked />
+              六轴同步频率范围</label
+            ><span class="meta"
+              >解锁后拖动平移，Shift + 拖动框选，双击复位</span
+            >
+          </div>
+        </div>
+        <div id="legend" class="legend"></div>
+        <div id="warnings" class="notes"></div>
+        <div id="grid"></div>
+        <details class="panel detail">
+          <summary>本次计算使用的样本与连续片段</summary>
+          <div id="usage"></div>
+        </details>
+      </section>
+      <section id="peaks">
+        <div class="sectionhead">
+          <div>
+            <h2>目标峰值对比</h2>
+            <p id="peakmeta">峰值与相邻频带的中位背景比较</p>
+          </div>
+          <div class="switches">
+            <button id="peaksCsv">峰值 CSV</button
+            ><button id="integrity">完整性 JSON</button>
+          </div>
+        </div>
+        <div class="panel detail">
+          <div id="peakTable"></div>
+          <p class="meta">
+            以实际峰为中心，h = max(搜索半宽, 2 个频点间隔)。取两侧 h &lt; |Δf|
+            ≤ 3h 的线性中位数作为背景。PSD 用 10 log₁₀ 比值，FFT 幅值用 20 log₁₀
+            比值。
+          </p>
+        </div>
+      </section>
+    </main>
+    <footer><a href="./THIRD-PARTY.txt">第三方软件许可</a></footer>
+  </body>
+</html>

@@ -1,0 +1,63 @@
+name: Test and publish Pages
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+permissions:
+  contents: read
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - run: python -m pip install -r tests/requirements.txt
+      - run: python -m playwright install --with-deps chromium
+      - run: python -m unittest discover -s tests
+      - run: python scripts/build.py
+      - name: Browser acceptance at the project subpath
+        run: |
+          mkdir -p "$RUNNER_TEMP/site"
+          ln -s "$PWD/dist" "$RUNNER_TEMP/site/imu-spectrum-analyzer"
+          python -m http.server 8766 --bind 127.0.0.1 --directory "$RUNNER_TEMP/site" &
+          server_pid=$!
+          trap 'kill "$server_pid"' EXIT
+          curl --retry 10 --retry-connrefused --fail --silent http://127.0.0.1:8766/imu-spectrum-analyzer/ -o /dev/null
+          python tests/browser_acceptance.py http://127.0.0.1:8766/imu-spectrum-analyzer/
+      - uses: actions/upload-pages-artifact@v3
+        if: github.ref == 'refs/heads/main' && github.event_name != 'pull_request'
+        with:
+          path: dist
+
+  deploy:
+    needs: test
+    if: github.ref == 'refs/heads/main' && github.event_name != 'pull_request'
+    runs-on: ubuntu-latest
+    environment:
+      name: github-pages
+      url: ${{ steps.release.outputs.page_url }}
+    concurrency:
+      group: pages-deploy
+      cancel-in-progress: false
+    permissions:
+      contents: read
+      pages: write
+      id-token: write
+    steps:
+      - uses: actions/configure-pages@v5
+      - name: Deploy
+        id: release
+        uses: actions/deploy-pages@v4
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - run: python -m pip install playwright==1.65.2 && python -m playwright install --with-deps chromium
+      - name: Test deployed URL
+        env:
+          PAGE_URL: ${{ steps.release.outputs.page_url }}
+        run: python tests/smoke.py "$PAGE_URL"

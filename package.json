@@ -1,0 +1,10 @@
+{
+  "name": "imu-spectrum-analyzer",
+  "version": "0.1.0",
+  "private": true,
+  "scripts": {
+    "build": "python3 scripts/build.py",
+    "start": "python3 -m http.server 8766 --bind 127.0.0.1 --directory dist",
+    "test": "python3 -m unittest discover -s tests"
+  }
+}

@@ -1,0 +1,14 @@
+IMU Spectrum Analyzer — third-party software
+
+Apache ECharts 5.6.0: Apache-2.0; notices in src/vendor/.
+Source: https://github.com/apache/echarts/tree/5.6.0
+
+Pyodide 0.27.7: Mozilla Public License 2.0 (runtime/PYODIDE-LICENSE).
+Matching upstream source and build recipes:
+https://github.com/pyodide/pyodide/tree/0.27.7
+
+CPython 3.12.7, Emscripten 3.1.58 and OpenBLAS 0.3.26 (with LAPACK):
+see the versioned license files and LAPACK.txt in runtime/.
+
+NumPy 2.0.2, SciPy 1.14.1 and pyulog 1.4.0: BSD licenses and bundled
+third-party notices in the corresponding .whl (ZIP) archives in runtime/.
