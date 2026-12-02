@@ -62,6 +62,8 @@ def main():
         "src/imu_io.py",
         "src/spectrum.py",
         "src/engine.py",
+        "src/diagnostics.py",
+        "src/diagnostics.js",
         "src/vendor/echarts.min.js",
         "src/vendor/ECHARTS-LICENSE",
         "src/vendor/ECHARTS-NOTICE",

@@ -205,6 +205,7 @@ async function loadWaves(refine = false) {
 function readParams() {
   const length = $("lengthMode").value;
   return {
+    taper: $("taper").value, detrend: $("detrend").value,
     start: state.time[0],
     end: state.time[1],
     method: $("method").value,
@@ -228,6 +229,7 @@ function updateOutputs() {
   $("integrity").disabled = !state.sets.length || busy;
 }
 async function calculate() {
+  clearDiagnostic();
   const v = ++analysisVersion,
     p = readParams(),
     channels = [];
@@ -347,6 +349,7 @@ function warnings() {
     if (good.length > 1 && good.some((r) => !sameSupport(r, good[0])))
       msgs.push(
         kind +
+          (state.params.method === "fft" ? " 的 FFT 宽带幅值底随样本长度变化；" : "") +
           " 的分段长度、频率网格、时钟处理或有效采样时段不同，不能作严格同条件消融。",
       );
     for (const r of rows) {
@@ -391,7 +394,7 @@ function refreshResults() {
       : "N=" + p?.nperseg;
   $("specmeta").textContent = p
     ? (p.method === "fft"
-        ? "FFT 幅值谱 · Hann · 最长连续段"
+        ? "FFT 幅值谱 · " + p.taper + " · 最长连续段"
         : "Welch PSD · " +
           lengthText +
           " · 重叠 " +
@@ -441,10 +444,10 @@ function refreshResults() {
       " ± " +
       fmt(p.radius) +
       " Hz · " + (p.method === "welch"
-        ? "比较同一频带的振动量请看频带 RMS。主瓣 RMS 含峰附近五个频点的信号与噪声。"
+        ? "比较同一频带的振动量请看频带 RMS。主瓣 RMS 含当前窗型主瓣频点的信号与噪声。"
         : "FFT 显示频点的峰值幅度；偏离频点的正弦幅值可能偏低。") +
-      " 突出度是峰与局部背景中位数的比值，随机噪声也可产生局部峰。"
-    : "峰值与相邻频带的中位背景比较";
+      " 突出度是峰与局部背景均值的比值，随机噪声也可产生局部峰。"
+    : "峰值与相邻频带的平均背景比较";
   state.viewNotes = [];
   for (let i = 0; i < 6; i++) {
     const cap = finiteRange(i),
@@ -476,6 +479,7 @@ function peakRows() {
   return rows;
 }
 function renderTables() {
+  updateDiagnosticControls();
   $("usage").innerHTML = table(
     [
       "数据集 / 通道",
@@ -509,10 +513,11 @@ function renderTables() {
       "轴",
       "峰所在频点 / Hz",
       state.params?.method === "fft" ? "频点幅值（峰值）" : "峰处 PSD",
-      "背景中位数",
+      "背景均值",
       "线性单位",
       "突出度 / dB",
       ...(state.params?.method === "welch" ? ["目标频带 RMS", "峰主瓣 RMS", "RMS 单位"] : []),
+      state.params?.method === "fft" ? "Hann 插值 Hz / 峰幅" : "主瓣 / 噪声带宽 (dB)",
       "背景频带 / Hz",
       "说明",
     ],
@@ -525,6 +530,7 @@ function renderTables() {
       measure(r.track.unit, state.params.method),
       fmt(p.prominence_db, 1),
       ...(state.params?.method === "welch" ? [p.band_rms?.toPrecision(4), p.lobe_rms?.toPrecision(4), r.track.unit] : []),
+      state.params?.method === "fft" ? (p.interpolated_hz == null ? "—" : fmt(p.interpolated_hz, 3) + " / " + p.interpolated_amplitude.toPrecision(4)) : fmt(p.lobe_to_noise_db, 1),
       bandsText(p),
       [p.reason, p.band_rms != null && !p.band_complete ? "目标频带仅部分覆盖" : ""].filter(Boolean).join(" · "),
     ]),
@@ -576,6 +582,7 @@ async function upload(files) {
   for (const file of files) {
     message("正在读取 " + file.name + " …");
     const options = {time_unit: $("tu").value, gyro_unit: $("gu").value, accel_unit: $("au").value};
+    if ($("clockMode").value !== "source") Object.assign(options, {clock_mode: $("clockMode").value, nominal_hz: $("nominalHz").valueAsNumber});
     try {
       addRecording(await runTask("import", {file, options}));
     } catch (e) {
@@ -625,7 +632,7 @@ function exportCsv(peak) {
     "view_lo_hz",
     "view_hi_hz",
     "linear_unit",
-    "display_scale",
+    "display_scale", "detrend",
     "auto_target_windows", "effective_dof", "psd_ci90_factor_low", "psd_ci90_factor_high",
     "strategy", "length_mode", "used_segments", "used_duration_s", "df_hz", "min_segment_fs_hz",
   ];
@@ -639,6 +646,7 @@ function exportCsv(peak) {
         "prominence_db",
         "background_bands_hz",
         "background_bins",
+        "enbw_hz", "lobe_to_noise_db", "hann_interpolated_hz", "hann_interpolated_amplitude",
         "band_power", "band_rms", "band_complete", "peak_lobe_rms", "rms_unit",
         "status",
       ]
@@ -666,12 +674,12 @@ function exportCsv(peak) {
           v.resampled,
           v.fs,
           p.method,
-          "Hann",
+          p.taper === "hann" ? "Hann" : p.taper,
           p.method === "welch" ? v.nperseg : "",
           p.method === "welch" ? p.overlap : "",
           ...state.ranges[i],
           measure(r.track.unit, p.method),
-          $("scale").value,
+          $("scale").value, p.detrend,
           p.method === "welch" && p.nperseg === "auto" ? p.min_windows : "", v.edof, ...(v.psd_ci90_factors || [null, null]),
           p.strategy, p.method === "fft" ? "" : p.nperseg === "auto" ? "auto" : "manual",
           v.used_segments, v.used_duration, v.df, v.fs_min,
@@ -690,6 +698,7 @@ function exportCsv(peak) {
             k.prominence_db,
             bandsText(k),
             k.background_bins,
+            v.enbw_hz, k.lobe_to_noise_db, k.interpolated_hz, k.interpolated_amplitude,
             k.band_power, k.band_rms, k.band_rms == null ? null : k.band_complete, k.lobe_rms, p.method === "welch" ? r.track.unit : "",
             k.reason,
           ]
@@ -744,7 +753,7 @@ function exportSummary() {
       }),
     ),
     usage: state.rows.map((r) => {
-      const { values, freq, ...usage } = r.result;
+      const { values, freq, blocks, ...usage } = r.result;
       return { dataset: r.ds.label, track: r.key, ...usage };
     }),
     warnings: warnings(),
@@ -874,6 +883,7 @@ async function exportFigure(type) {
   }
 }
 function init() {
+  initDiagnostics();
   initCharts();
   updateOutputs();
   renderTables();
@@ -964,14 +974,14 @@ function init() {
     $(id).onkeydown = (e) => {
       if (e.key === "Enter") $("applyTime").click();
     };
-  for (const id of ["method", "lengthMode", "nperseg", "strategy", "overlap", "target", "radius"])
+  for (const id of ["taper", "detrend", "method", "lengthMode", "nperseg", "strategy", "overlap", "target", "radius"])
     $(id).onchange = () => {
       const fft = $("method").value === "fft";
       $("lengthMode").disabled = $("overlap").disabled = fft;
       $("customLength").hidden = fft || $("lengthMode").value !== "custom";
       calculate();
     };
-  $("scale").onchange = () => specCharts.forEach((_, i) => specUpdate(i));
+  $("confidence").onchange = $("logFreq").onchange = $("scale").onchange = () => specCharts.forEach((_, i) => specUpdate(i));
   $("presets").onclick = (e) => {
     const b = e.target.dataset.band;
     if (!b) return;

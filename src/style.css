@@ -511,3 +511,6 @@ footer a { color: #526e73; font-size: .875rem; }
 
 .controls label[hidden] { display: none; }
 #support { white-space: pre-line; line-height: 1.6; }
+
+.diagnostic-plot { height: 285px; margin-top: 12px; }
+#diagNotes { white-space: pre-line; }

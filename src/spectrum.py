@@ -30,10 +30,36 @@ def waveform(track, budget=1400, start=None, end=None):
                 n - 1,
             ]
         )
+    clip_rows = [[] for _ in range(3)]
+    if track.clipping:
+        kept = []
+        for axis, clipped in enumerate(track.clipping):
+            if source_ids is not None:
+                positions = np.searchsorted(source_ids, clipped)
+                ok = positions < len(source_ids)
+                positions = positions[ok]
+                positions = positions[source_ids[positions] == clipped[ok]]
+            else:
+                positions = clipped
+            # One marker per occupied display bucket, never count padding or
+            # draw an event at an invented/interpolated timestamp.
+            if len(positions):
+                _, first = np.unique(positions // step, return_index=True)
+                clip_rows[axis] = positions[first]
+                kept.extend(positions[first])
+        if kept:
+            ids = np.union1d(ids, kept)
     segments = np.searchsorted(
         track.breaks, ids if source_ids is None else source_ids[ids], side="right"
     )
     data = np.column_stack((t[ids], xyz[ids])).tolist()
+    if any(len(rows) for rows in clip_rows):
+        flags = np.zeros(len(ids), dtype=int)
+        for axis, rows in enumerate(clip_rows):
+            if len(rows):
+                flags[np.searchsorted(ids, rows)] |= 1 << axis
+        for i in np.flatnonzero(flags):
+            data[i].append(int(flags[i]))
     # Insert a separator even when display reduction skips the exact boundary.
     edges = np.flatnonzero(np.diff(segments)) + 1
     for i in edges[::-1]:
@@ -41,7 +67,7 @@ def waveform(track, budget=1400, start=None, end=None):
     return data
 
 
-def welch_density(x, fs, length, overlap):
+def welch_density(x, fs, length, overlap, window="hann", detrend="constant"):
     """Group whole Welch windows to keep SciPy's strided view valid on wasm32."""
     hop = length - overlap
     count = 1 + (len(x) - length) // hop
@@ -57,10 +83,10 @@ def welch_density(x, fs, length, overlap):
         freq, power = signal.welch(
             x[first * hop : stop],
             fs=fs,
-            window="hann",
+            window=window,
             nperseg=length,
             noverlap=overlap,
-            detrend="constant",
+            detrend=detrend,
             scaling="density",
             axis=0,
         )
@@ -96,9 +122,9 @@ def automatic_length(lengths, overlap, strategy, min_windows=2):
     return n
 
 
-def welch_uncertainty(counts, n, hop):
+def welch_uncertainty(counts, n, hop, window="hann"):
     """Equivalent DOF for independent runs of Hann-windowed Gaussian white noise."""
-    w = signal.windows.hann(n, sym=False)
+    w = signal.get_window(window, n)
     lags = np.arange(1, min(max(counts), (n - 1) // hop + 1))
     total = sum(counts)
     variance = float(total)
@@ -139,7 +165,34 @@ def align_density(f, power, fs, target, upper):
     return result / target[1]
 
 
-def segment_spectrum(track, run, method, n, overlap, fit=None):
+def sinc_sample(t, x, grid, fs):
+    """Local Lanczos reconstruction with nonuniform quadrature weights, within one run."""
+    out = np.empty((len(grid), x.shape[1]))
+    spacing = np.gradient(t) * fs
+    radius = 12
+    offsets = np.arange(-radius, radius + 1)
+    probe_min, probe_max = np.inf, 0.0
+    for first in range(0, len(grid), 2048):
+        g = grid[first : first + 2048]
+        idx = np.searchsorted(t, g)[:, None] + offsets
+        valid = (idx >= 0) & (idx < len(t))
+        idx = np.clip(idx, 0, len(t) - 1)
+        lag = (t[idx] - g[:, None]) * fs
+        w = (
+            np.sinc(lag)
+            * np.sinc(lag / radius)
+            * (abs(lag) < radius)
+            * valid
+            * spacing[idx]
+        )
+        w /= w.sum(axis=1)[:, None]
+        out[first : first + len(g)] = np.einsum("ij,ijk->ik", w, x[idx])
+        gain = abs(np.sum(w * np.exp(2j * np.pi * 0.4 * lag), axis=1))
+        probe_min, probe_max = min(probe_min, gain.min()), max(probe_max, gain.max())
+    return out, (20 * np.log10(np.maximum([probe_min, probe_max], 1e-15))).tolist()
+
+
+def uniform_samples(track, run, fit=None, bandlimited=True):
     t = track.t[run]
     x = track.xyz[run].astype(float)
     if fit:
@@ -153,20 +206,45 @@ def segment_spectrum(track, run, method, n, overlap, fit=None):
         grid = np.linspace(t[0], t[-1], len(t))
     deviation = float(np.max(abs(t - grid)) * fs)
     resampled = fit is None and deviation > 1e-5
+    probe = None
     if resampled:
-        x = np.column_stack([np.interp(grid, t, y) for y in x.T])
+        if bandlimited:
+            x, probe = sinc_sample(t, x, grid, fs)
+        else:
+            x = np.column_stack([np.interp(grid, t, y) for y in x.T])
+    return grid, x, fs, deviation, resampled, probe
+
+
+def segment_spectrum(
+    track,
+    run,
+    method,
+    n,
+    overlap,
+    fit=None,
+    bandlimited=False,
+    taper="hann",
+    detrend="constant",
+):
+    grid, x, fs, deviation, resampled, probe = uniform_samples(
+        track, run, fit, bandlimited
+    )
     if method == "fft":
-        window = signal.windows.hann(len(t), sym=False)
+        window = signal.get_window(taper, len(x))
         values = (
-            np.abs(np.fft.rfft((x - x.mean(axis=0)) * window[:, None], axis=0))
+            np.abs(
+                np.fft.rfft(
+                    signal.detrend(x, axis=0, type=detrend) * window[:, None], axis=0
+                )
+            )
             / window.sum()
         )
-        values[1 : (-1 if len(t) % 2 == 0 else None)] *= 2
-        freq = np.fft.rfftfreq(len(t), 1 / fs)
-        windows, used = 1, len(t)
+        values[1 : (-1 if len(x) % 2 == 0 else None)] *= 2
+        freq = np.fft.rfftfreq(len(x), 1 / fs)
+        windows, used = 1, len(x)
     else:
         noverlap = int(n * overlap)
-        freq, values, windows = welch_density(x, fs, n, noverlap)
+        freq, values, windows = welch_density(x, fs, n, noverlap, taper, detrend)
         used = n + (windows - 1) * (n - noverlap)
     support = dict(
         start=grid[0],
@@ -175,6 +253,7 @@ def segment_spectrum(track, run, method, n, overlap, fit=None):
         fs=fs,
         windows=windows,
         resampled=resampled,
+        probe_04fs_gain_db=probe,
         clock_model="fifo_anchor_fit" if fit else "source",
         grid_offset_max_samples=deviation,
         anchor_residual_max_samples=fit[4] if fit else None,
@@ -197,11 +276,15 @@ def estimate(
     overlap=0.5,
     strategy="strict",
     arrays=False,
+    taper="hann",
+    detrend="constant",
 ):
     if not np.isfinite([start, end, overlap]).all() or end <= start:
         raise ValueError("分析时间必须为有限值，且起点小于终点")
     if (
         method not in ("fft", "welch")
+        or taper not in ("hann", "flattop", "blackmanharris")
+        or detrend not in ("constant", "linear")
         or strategy not in ("standard", "strict")
         or not 0 <= overlap < 1
     ):
@@ -280,7 +363,17 @@ def estimate(
         upper = min(upper, freq[-1] + freq[1] / 2)
         values = np.zeros((len(freq), 3))
     for run, model in zip(candidates, clocks):
-        f, power, part = segment_spectrum(track, run, method, n, overlap, model)
+        f, power, part = segment_spectrum(
+            track,
+            run,
+            method,
+            n,
+            overlap,
+            model,
+            strategy == "standard",
+            taper,
+            detrend,
+        )
         if len(candidates) == 1:
             freq, values = f, power
         else:
@@ -310,16 +403,24 @@ def estimate(
             out["notes"].append(f"{track.clipping_source} X/Y/Z：{counts}")
     if method == "welch":
         dof, ci = welch_uncertainty(
-            [p["windows"] for p in parts], n, n - int(n * overlap)
+            [p["windows"] for p in parts], n, n - int(n * overlap), taper
+        )
+        w = signal.get_window(taper, n)
+        common_grid = np.isclose(min(rates), max(rates), rtol=1e-10)
+        out["enbw_hz"] = (
+            float(max(rates) * np.dot(w, w) / w.sum() ** 2) if common_grid else None
         )
         out["edof"] = dof
-        out["psd_ci90_factors"] = (
-            ci if np.isclose(min(rates), max(rates), rtol=1e-10) else None
-        )
+        out["psd_ci90_factors"] = ci if common_grid and not out["resampled"] else None
     if out["resampled"]:
         offset = max(p["grid_offset_max_samples"] for p in parts if p["resampled"])
+        probes = [p["probe_04fs_gain_db"] for p in parts if p["probe_04fs_gain_db"]]
+        if probes:
+            out["notes"].append(
+                f"0.4 fs 单音插值探针增益 {min(p[0] for p in probes):+.3f} 至 {max(p[1] for p in probes):+.3f} dB（含边缘）"
+            )
         out["notes"].append(
-            f"线性重采样，高频幅值可能衰减；最大校时 {offset:.3f} 个采样周期"
+            f"{'窗化 sinc' if strategy == 'standard' else '线性'}重采样；最大校时 {offset:.3f} 个采样周期"
         )
     if method == "welch" and out["windows"] == 1:
         out["notes"].append("仅 1 个 Welch 窗，谱估计稳定性有限")
@@ -334,12 +435,15 @@ def estimate(
     )
 
 
-def peak_stats(freq, values, target, radius, method, upper=None):
-    """Select highest interior local maximum; use flanking median as reference."""
+def peak_stats(
+    freq, values, target, radius, method, upper=None, taper="hann", enbw=None
+):
+    """Select highest interior local maximum; use flanking mean as reference."""
     f, y = np.asarray(freq), np.asarray(values)
     if radius <= 0 or target < 0 or not np.isfinite([target, radius]).all():
         raise ValueError("目标频率应 ≥ 0，搜索半宽应 > 0")
-    inner = max(3.0, 2 * (f[1] - f[0]))
+    width = {"hann": 2, "flattop": 5, "blackmanharris": 4}[taper]
+    inner = max(3.0, width * (f[1] - f[0]))
     out = dict(
         target=target,
         radius=radius,
@@ -376,8 +480,16 @@ def peak_stats(freq, values, target, radius, method, upper=None):
     if not candidates.size:
         return dict(out, reason="邻域内没有局部峰")
     i = candidates[np.argmax(y[candidates])]
-    if method == "welch" and 2 <= i < len(f) - 2:
-        out["lobe_rms"] = float(np.sqrt(y[i - 2 : i + 3].sum() * df))
+    if method == "welch" and width <= i < len(f) - width:
+        out["lobe_rms"] = float(np.sqrt(y[i - width : i + width + 1].sum() * df))
+    if method == "fft" and taper == "hann" and 1 < i < len(f) - 2:
+        a, b, c = y[i - 1 : i + 2]
+        delta = 2 * (c - a) / (a + 2 * b + c)
+        if abs(delta) <= 0.5:
+            out.update(
+                interpolated_hz=float(f[i] + delta * df),
+                interpolated_amplitude=float(b * (1 - delta**2) / np.sinc(delta)),
+            )
     dist = abs(f - f[i])
     mask = (dist > inner) & (dist <= 3 * inner)
     bands = [
@@ -393,8 +505,12 @@ def peak_stats(freq, values, target, radius, method, upper=None):
     )
     if mask.sum() < 3:
         return dict(out, reason="背景频点不足")
-    bg = float(np.median(y[mask]))
+    bg = float(np.mean(y[mask]))
     out["background"] = bg
+    if enbw and bg > 0 and out["lobe_rms"] and method == "welch":
+        out["lobe_to_noise_db"] = float(
+            10 * np.log10(out["lobe_rms"] ** 2 / (bg * enbw))
+        )
     if bg > 0 and y[i] > 0:
         out["prominence_db"] = (10 if method == "welch" else 20) * np.log10(y[i] / bg)
     else:

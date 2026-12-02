@@ -119,6 +119,12 @@ function waveUpdate() {
       data: wave.map((row) => [row[0] + ds.offset, row[i + 1]]),
       connectNulls: false,
     }));
+    for (let i=0; i<3; i++) {
+      const hits=wave.filter(row=>row[4] & (1<<i));
+      if(hits.length) opt.series[i].markPoint={symbol:"diamond",symbolSize:9,
+        itemStyle:{color:"#c23947"},label:{show:false},
+        data:hits.map(row=>({name:t.quality.clipping_source,coord:[row[0]+ds.offset,row[i+1]]}))};
+    }
     const areas = [];
     function addVisibleArea(start, end, color) {
       const left = Math.max(start, state.timeView[0]);
@@ -194,7 +200,7 @@ function lowerBound(a, x) {
   return lo;
 }
 // Screen-only min/max envelope. CSV and peak calculations retain every bin.
-function plottedBins(f, y, lo, hi, width) {
+function plottedBins(f, y, lo, hi, width, blocks) {
   let start = Math.max(0, lowerBound(f, lo) - 1),
     end = Math.min(f.length, lowerBound(f, hi) + 1);
   const step = Math.max(1, Math.ceil((end - start) / Math.max(200, width)));
@@ -202,7 +208,15 @@ function plottedBins(f, y, lo, hi, width) {
   for (let j = start; j < end; j += step) {
     let min = j,
       max = j;
-    for (let k = j + 1; k < Math.min(j + step, end); k++) {
+    const stop=Math.min(j+step,end);
+    for (let k = j + 1; k < stop; k++) {
+      if(blocks && k%128===0 && k+128<=stop) {
+        const low=blocks[k/64], high=blocks[k/64+1];
+        if(y[low]<y[min]) min=low;
+        if(y[high]>y[max]) max=high;
+        k+=127;
+        continue;
+      }
       if (y[k] < y[min]) min = k;
       if (y[k] > y[max]) max = k;
     }
@@ -230,7 +244,7 @@ function specUpdate(i) {
       p = row.peaks[i % 3],
       unit = measure(row.track.unit, mode);
     units.add(unit);
-    const data = plottedBins(freq, values[i % 3], lo, hi, ch.getWidth());
+    const data = plottedBins(freq, values[i % 3], lo, hi, ch.getWidth(), row.result.blocks?.[i%3]);
     const s = {
       name: row.ds.label,
       type: "line",
@@ -263,9 +277,22 @@ function specUpdate(i) {
         data: [{ xAxis: state.params.target }],
       };
     series.push(s);
+    const ci=row.result.psd_ci90_factors;
+    if ($("confidence").checked && mode==="welch" && ci) {
+      const interior=data.filter(([hz,v])=>hz>=2*row.result.df && hz<=freq.at(-1)-2*row.result.df && Number.isFinite(v));
+      if (interior.length>1) series.push({type:"custom",name:"90% "+row.ds.label,silent:true,z:0,data:[0],
+        renderItem:(_,api)=>{
+          const edge=(factor,points)=>points.map(([hz,v])=>api.coord([hz,db?v+10*Math.log10(factor):v*factor]));
+          const pts=[...edge(ci[0],interior),...edge(ci[1],interior).reverse()];
+          return {type:"polygon",shape:{points:pts},style:{fill:row.ds.color,opacity:0.15}};
+        },clip:true});
+    }
   }
   opt.grid = { left: 52, right: 12, top: 22, bottom: 25 };
-  opt.xAxis.min = lo;
+  const positive=rows.filter(r=>r.result.freq).map(r=>r.result.df);
+  const log=$("logFreq").checked && positive.length && hi>Math.max(lo,Math.min(...positive));
+  opt.xAxis.type=log?"log":"value";
+  opt.xAxis.min=log?Math.max(lo,Math.min(...positive)):lo;
   opt.xAxis.max = hi > lo ? hi : lo + 1;
   const quantity = Array.from(units).join(" / ") || "—";
   opt.title = {
@@ -323,6 +350,7 @@ function setBand(i, lo, hi, { full = false, all = $("sync").checked } = {}) {
     message("频率终点必须大于起点");
     return;
   }
+  clearDiagnostic();
   state.viewNotes = [];
   for (let j = 0; j < 6; j++) {
     if (!all && i !== j) continue;
@@ -356,15 +384,18 @@ function attachPlot(
       x = e.clientX - rect.left - el.clientLeft,
       y = e.clientY - rect.top - el.clientTop;
     const grid = ch.getModel().getComponent("grid").coordinateSystem.getRect();
+    const screenRatio=Math.max(0,Math.min(1,(x-grid.x)/grid.width));
+    const [lo,hi]=readRange();
+    const coord=ch.convertFromPixel({xAxisIndex:0},grid.x+screenRatio*grid.width);
     return {
       x,
-      grid,
+      grid, screenRatio,
       inside:
         x >= grid.x &&
         x <= grid.x + grid.width &&
         y >= grid.y &&
         y <= grid.y + grid.height,
-      ratio: Math.max(0, Math.min(1, (x - grid.x) / grid.width)),
+      ratio: hi>lo ? (coord-lo)/(hi-lo) : screenRatio,
     };
   };
   let drag = null,
@@ -397,9 +428,9 @@ function attachPlot(
     if (!drag) return;
     const p = location(e);
     if (box) {
-      const { grid, ratio } = p;
-      box.style.left = grid.x + Math.min(drag.ratio, ratio) * grid.width + "px";
-      box.style.width = Math.abs(drag.ratio - ratio) * grid.width + "px";
+      const { grid, screenRatio } = p;
+      box.style.left = grid.x + Math.min(drag.screenRatio, screenRatio) * grid.width + "px";
+      box.style.width = Math.abs(drag.screenRatio - screenRatio) * grid.width + "px";
       box.style.top = grid.y + "px";
       box.style.height = grid.height + "px";
       box.hidden = false;

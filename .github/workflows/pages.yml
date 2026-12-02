@@ -28,6 +28,7 @@ jobs:
           trap 'kill "$server_pid"' EXIT
           curl --retry 10 --retry-connrefused --fail --silent http://127.0.0.1:8766/imu-spectrum-analyzer/ -o /dev/null
           python tests/browser_acceptance.py http://127.0.0.1:8766/imu-spectrum-analyzer/
+          python tests/browser_diagnostics.py http://127.0.0.1:8766/imu-spectrum-analyzer/
       - uses: actions/upload-pages-artifact@v3
         if: github.ref == 'refs/heads/main' && github.event_name != 'pull_request'
         with:

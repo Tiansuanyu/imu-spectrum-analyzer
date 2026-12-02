@@ -8,6 +8,7 @@
     <script defer src="./src/vendor/echarts.min.js"></script>
     <script defer src="./src/charts.js"></script>
     <script defer src="./src/client.js"></script>
+    <script defer src="./src/diagnostics.js"></script>
     <script defer src="./src/app.js"></script>
   </head>
   <body>
@@ -20,7 +21,7 @@
         </div>
         <nav>
           <a href="#source">数据源</a><a href="#waveform">时域</a
-          ><a href="#spectra">频谱</a><a href="#peaks">峰值</a>
+          ><a href="#spectra">频谱</a><a href="#peaks">峰值</a><a href="#measurements">专项分析</a>
         </nav>
         <span class="local">本地分析</span>
       </div>
@@ -52,7 +53,8 @@
               <div class="controls">
                 <label
                   >时间单位<select id="tu">
-                    <option value="auto">自动判断</option>
+                    <option value="auto">自动判断（50–5000 Hz）</option>
+                    <option value="auto_fast">高速自动（5–32 kHz）</option>
                     <option>s</option>
                     <option>ms</option>
                     <option>us</option>
@@ -72,6 +74,8 @@
                   </select></label
                 >
               </div>
+              <label>文本时钟<select id="clockMode"><option value="source">文件时间戳</option><option value="counter">设备计数器 / 采样率</option><option value="odr">行序号 / 采样率（假设无缺样）</option></select></label>
+              <label>设备采样率 / Hz <input type="number" id="nominalHz" min="0" step="any" placeholder="例如 8000"></label>
             </details>
           </div>
           <div class="panel sources">
@@ -202,6 +206,12 @@
                 value="3"
             /></label>
           </div>
+          <details><summary>频谱显示与估计设置</summary><div class="controls">
+            <label>窗函数<select id="taper"><option value="hann">Hann</option><option value="flattop">Flat top</option><option value="blackmanharris">Blackman–Harris</option></select></label>
+            <label>去趋势<select id="detrend"><option value="constant">去均值</option><option value="linear">线性</option></select></label>
+            <label><input id="logFreq" type="checkbox"> 对数频率</label>
+            <label><input id="confidence" type="checkbox"> 90% 固定频点 PSD 区间</label>
+          </div></details>
           <div class="freqcontrols">
             <div class="presets" id="presets">
               <button data-band="full">全频段</button
@@ -259,7 +269,7 @@
         <div class="sectionhead">
           <div>
             <h2>目标峰值对比</h2>
-            <p id="peakmeta">峰值与相邻频带的中位背景比较</p>
+            <p id="peakmeta">峰值与相邻频带的平均背景比较</p>
           </div>
           <div class="switches">
             <button id="peaksCsv">峰值 CSV</button
@@ -269,12 +279,23 @@
         <div class="panel detail">
           <div id="peakTable"></div>
           <p class="meta">
-            以实际峰为中心，h = max(搜索半宽, 2 个频点间隔)。取两侧 h &lt; |Δf|
-            ≤ 3h 的线性中位数作为背景。PSD 用 10 log₁₀ 比值，FFT 幅值用 20 log₁₀
-            比值。
+            背景取峰两侧距峰 h 至 3h 范围的线性均值。h 取 3 Hz 与所选窗的主瓣半宽中较大者。主瓣与噪声之比采用平均背景 × 等效噪声带宽（ENBW）。
           </p>
         </div>
       </section>
+      <section id="measurements"><h2>专项分析</h2><div class="panel detail">
+        <div class="controls"><label>测量<select id="diagMode">
+          <option value="levels">PSD、ASD 与累计 RMS</option><option value="stft">STFT 时频图</option>
+          <option value="transfer">传递函数、相位与相干</option><option value="align">互相关对齐</option>
+          <option value="allan">静态 Allan 方差</option><option value="noise">白噪声峰值检验</option>
+        </select></label><label>当前数据集的轴<select id="diagAxis"></select></label>
+        <label id="refLabel">参考输入<select id="diagRef"></select></label>
+        <label id="pairedLabel"><input id="paired" type="checkbox"> 同一采集事件、对应轴方向一致</label>
+        <label id="telemetryLabel">同步遥测<select id="telemetry"></select></label>
+        <label id="unitLabel">测量单位<select id="diagUnit"></select></label></div>
+        <button id="diagRun">计算专项分析</button><button id="useOffset" hidden>应用建议偏移</button>
+        <p id="diagNotes" class="meta" aria-live="polite"></p><div id="diagPlots"></div>
+      </div></section>
     </main>
     <footer><a href="./THIRD-PARTY.txt">第三方软件许可</a></footer>
   </body>

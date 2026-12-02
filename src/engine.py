@@ -21,9 +21,7 @@ def ingest(name, options, data):
     digest.update(repr((suffix, sorted(opts.items()))).encode())
     key = digest.hexdigest()
     if key not in recordings:
-        recordings[key] = read_file(
-            raw if suffix == ".ulg" else bytes(raw), name, **opts
-        )
+        recordings[key] = read_file(raw, name, **opts)
     rec = recordings[key]
     return json.dumps(
         dict(
@@ -32,6 +30,7 @@ def ingest(name, options, data):
             format=suffix[1:].upper(),
             origin=rec.origin,
             notes=rec.notes,
+            telemetry=list(rec.telemetry),
             tracks=[track.meta() for track in rec.tracks],
         )
     )
@@ -46,7 +45,18 @@ def wave(file_id, key, bounds):
 
 
 @lru_cache(maxsize=16)
-def cached_estimate(file_id, key, start, end, method, length, overlap, strategy):
+def cached_estimate(
+    file_id,
+    key,
+    start,
+    end,
+    method,
+    length,
+    overlap,
+    strategy,
+    taper="hann",
+    detrend="constant",
+):
     return estimate(
         get_track(file_id, key),
         start,
@@ -56,6 +66,8 @@ def cached_estimate(file_id, key, start, end, method, length, overlap, strategy)
         overlap,
         strategy,
         arrays=True,
+        taper=taper,
+        detrend=detrend,
     )
 
 
@@ -107,6 +119,8 @@ def spectrum(params, buffers=False):
             common.get(kind, p["nperseg"]),
             p["overlap"],
             strategy,
+            p.get("taper", "hann"),
+            p.get("detrend", "constant"),
         )
         peaks = [
             peak_stats(
@@ -116,6 +130,8 @@ def spectrum(params, buffers=False):
                 p["radius"],
                 p["method"],
                 result["upper_hz"],
+                p.get("taper", "hann"),
+                result.get("enbw_hz"),
             )
             for axis in result.get("values", ())
         ]
@@ -129,3 +145,33 @@ def spectrum(params, buffers=False):
             result = dict(result, freq=exported[0], values=exported[1:])
         rows.append(dict(id=item["id"], key=item["key"], result=result, peaks=peaks))
     return rows if buffers else json.dumps(rows, allow_nan=False)
+
+
+def diagnose(params):
+    from diagnostics import diagnostic, noise_test
+
+    p = json.loads(params)
+    rec = recordings[p["id"]]
+    track = get_track(p["id"], p["key"])
+    if p["mode"] == "noise":
+        result = cached_estimate(
+            p["id"],
+            p["key"],
+            p["start"] - p["offset"],
+            p["end"] - p["offset"],
+            p["method"],
+            p["actual_n"],
+            p["overlap"],
+            p["strategy"],
+            p["taper"],
+            p["detrend"],
+        )
+        output = noise_test(result, p["axis"], p, peak_stats)
+    else:
+        ref = (
+            get_track(p["ref_id"], p["ref_key"])
+            if p["mode"] in ("align", "transfer")
+            else None
+        )
+        output = diagnostic(rec, track, ref, p)
+    return json.dumps(output, allow_nan=False)

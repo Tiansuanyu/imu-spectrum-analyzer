@@ -17,25 +17,32 @@ engineWorker.onerror = () => {
 };
 // Python is synchronous. Keep just the latest waiting spectrum request while
 // the current one finishes; imports and explicit releases stay ordered.
-let spectrumRunning = false;
-let nextSpectrum;
+const streams = new Map();
 function runTask(action, payload) {
-  if (action !== "spectrum") return postTask(action, payload);
+  const key = action === "wave" && payload.bounds?.start != null
+    ? "wave/" + payload.id + "/" + payload.key : action;
+  if (key === "wave" || ["import", "forget"].includes(action)) return postTask(action, payload);
   return new Promise((resolve, reject) => {
-    nextSpectrum?.resolve([]);
-    nextSpectrum = {payload, resolve, reject};
-    if (!spectrumRunning) drainSpectra();
+    const task = {payload, resolve, reject};
+    const stream = streams.get(key);
+    if (stream) {
+      stream.next?.resolve([]);
+      stream.next = task;
+    } else {
+      const queue = {next: task};
+      streams.set(key, queue);
+      drain(key, action, queue);
+    }
   });
 }
-async function drainSpectra() {
-  spectrumRunning = true;
-  while (nextSpectrum) {
-    const task = nextSpectrum;
-    nextSpectrum = undefined;
-    try { task.resolve(await postTask("spectrum", task.payload)); }
+async function drain(key, action, queue) {
+  while (queue.next) {
+    const task = queue.next;
+    queue.next = null;
+    try { task.resolve(await postTask(action, task.payload)); }
     catch (error) { task.reject(error); }
   }
-  spectrumRunning = false;
+  streams.delete(key);
 }
 function postTask(action, payload) {
   if (engineFailure) return Promise.reject(engineFailure);

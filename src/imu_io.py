@@ -45,6 +45,7 @@ class Track:
     analysis_breaks: np.ndarray = field(default_factory=lambda: np.empty(0, dtype=int))
     clipping: tuple = ()
     clipping_source: str = ""
+    source_t: np.ndarray | None = None
 
     def inspect(self):
         delta = np.diff(self.t)
@@ -73,6 +74,9 @@ class Track:
         a, b = int(bounds[i]), int(bounds[i + 1] - 1)
         self.quality = dict(
             samples=len(self.t),
+            source_clock_span_s=float(np.ptp(self.source_t))
+            if self.source_t is not None
+            else None,
             clock_fit_count=len(self.clock_fits),
             clipping_source=self.clipping_source,
             clipping_xyz=[len(a) for a in self.clipping] or None,
@@ -124,6 +128,7 @@ class Recording:
     tracks: list
     origin: str
     notes: list
+    telemetry: dict = field(default_factory=dict)
 
     def prepare(self):
         if not self.tracks:
@@ -143,7 +148,7 @@ def columns(data, names):
 
 def fifo_clock_fits(stamps_us, counts, periods_us):
     """Fit multi-sample packet runs whose anchors agree with a constant period."""
-    if len(counts) < 8 or not np.all(counts >= 2):
+    if len(counts) < 8 or not np.any(counts >= 2):
         return []
     ends = np.cumsum(counts) - 1
     stamps = stamps_us.astype(float)
@@ -151,9 +156,13 @@ def fifo_clock_fits(stamps_us, counts, periods_us):
     # Estimate rate over several packets to suppress alternating IRQ jitter.
     # Split a rate change before fitting; never infer a clock through a dropout.
     for group in np.split(
-        np.arange(len(ends)), np.flatnonzero(np.diff(periods_us) != 0) + 1
+        np.arange(len(ends)),
+        np.flatnonzero(
+            (np.diff(periods_us) != 0) | ((counts[:-1] >= 2) != (counts[1:] >= 2))
+        )
+        + 1,
     ):
-        if len(group) < 8:
+        if len(group) < 8 or counts[group[0]] < 2:
             continue
         k, t = ends[group], stamps[group]
         rate = np.median((t[4:] - t[:-4]) / (k[4:] - k[:-4]))
@@ -310,11 +319,54 @@ def vehicle_streams(data, topic, instance):
 
 
 def read_ulog(raw, name):
-    log = ULog(BytesIO(raw), list(TOPICS) + ["sensor_selection"])
+    log = ULog(
+        BytesIO(raw),
+        list(TOPICS)
+        + [
+            "sensor_selection",
+            "actuator_outputs",
+            "vehicle_thrust_setpoint",
+            "esc_status",
+        ],
+    )
     if log.file_corruption:
         raise ValueError("pyulog 检测到损坏的 ULog")
-    tracks, notes = [], []
+    tracks, notes, telemetry = [], [], {}
+    origin = log.start_timestamp * 1e-6
     for item in log.data_list:
+        if item.name in ("actuator_outputs", "vehicle_thrust_setpoint", "esc_status"):
+            data = item.data
+            for field, values in data.items():
+                active = np.isfinite(values)
+                ts = data["timestamp"]
+                if item.name == "actuator_outputs" and (
+                    m := re.fullmatch(r"output\[(\d+)\]", field)
+                ):
+                    idx = int(m[1])
+                    active &= idx < data.get("noutputs", 0)
+                    label = f"输出 {idx}（原始单位）"
+                elif item.name == "esc_status" and (
+                    m := re.fullmatch(r"esc\[(\d+)\]\.esc_rpm", field)
+                ):
+                    idx = int(m[1])
+                    active &= (idx < data.get("esc_count", 0)) & (
+                        (data.get("esc_online_flags", 255) & (1 << idx)) != 0
+                    )
+                    ts = data.get(f"esc[{idx}].timestamp", ts)
+                    label = f"ESC {idx} RPM"
+                elif item.name == "vehicle_thrust_setpoint" and field == "xyz[2]":
+                    ts = data.get("timestamp_sample", ts)
+                    values = -values
+                    label = "推力指令 −Z（归一化）"
+                else:
+                    continue
+                active &= ts > 0
+                if np.any(active):
+                    telemetry[f"{item.name}[{item.multi_id}] · {label}"] = (
+                        ts[active].astype(float) * 1e-6 - origin,
+                        values[active],
+                    )
+            continue
         if item.name == "sensor_selection":
             for k in ("gyro_device_id", "accel_device_id"):
                 if k in item.data:
@@ -338,16 +390,27 @@ def read_ulog(raw, name):
             notes.append(f"{item.name} [{item.multi_id}] 无法解析：{exc}")
     if not tracks:
         raise ValueError("；".join(notes) or "没有支持的 Topic")
-    origin = log.start_timestamp * 1e-6
     if log.dropouts:
         notes.append(f"ULog 记录了 {len(log.dropouts)} 次 logger dropout（全文件）")
     for track in tracks:
         track.t -= origin
-    return Recording(name, tracks, f"PX4 boot {origin:.9f} s", notes).prepare()
+    return Recording(
+        name, tracks, f"PX4 boot {origin:.9f} s", notes, telemetry
+    ).prepare()
 
 
-def read_text(raw, name, time_unit="auto", gyro_unit="UNKNOWN", accel_unit="UNKNOWN"):
-    text = raw.decode("utf-8-sig")
+def read_text(
+    raw,
+    name,
+    time_unit="auto",
+    gyro_unit="UNKNOWN",
+    accel_unit="UNKNOWN",
+    clock_mode="source",
+    nominal_hz=None,
+):
+    import codecs
+
+    text = codecs.decode(raw, "utf-8-sig")
     lines = [
         line.strip()
         for line in text.splitlines()
@@ -355,19 +418,31 @@ def read_text(raw, name, time_unit="auto", gyro_unit="UNKNOWN", accel_unit="UNKN
     ]
     if not lines:
         raise ValueError("空文件")
-    sep = "," if "," in lines[0] else None
+    sep = next((sep for sep in (",", ";", "|") if sep in lines[0]), None)
     first = [s.strip().lower() for s in lines[0].split(sep)]
     header_unit = None
+    order = list(range(7))
+    counter_index = None
+    has_header = False
     try:
         float(first[0])
     except ValueError:
         names = ["gyro_x", "gyro_y", "gyro_z", "acc_x", "acc_y", "acc_z"]
-        match = re.fullmatch(r"timestamp(?:_(s|ms|us|ns))?", first[0])
-        if not match or first[1:] != names:
-            raise ValueError(
-                "表头应为 timestamp,gyro_x,gyro_y,gyro_z,acc_x,acc_y,acc_z（timestamp 可带 _s/_ms/_us/_ns）"
-            )
-        header_unit = match.group(1)
+        has_header = True
+        ts_cols = [
+            (i, re.fullmatch(r"timestamp(?:_(s|ms|us|ns))?", col))
+            for i, col in enumerate(first)
+        ]
+        ts_cols = [(i, m) for i, m in ts_cols if m]
+        if len(ts_cols) != 1 or any(first.count(k) != 1 for k in names):
+            raise ValueError("表头需要唯一 timestamp（可带单位）和 gyro_x…acc_z 六列")
+        i, m = ts_cols[0]
+        header_unit = m.group(1)
+        order = [i, *(first.index(k) for k in names)]
+        if "counter" in first:
+            if first.count("counter") != 1:
+                raise ValueError("counter 列重复")
+            counter_index = first.index("counter")
         lines.pop(0)
     if len(lines) < 2:
         raise ValueError("至少需要两行样本")
@@ -375,12 +450,21 @@ def read_text(raw, name, time_unit="auto", gyro_unit="UNKNOWN", accel_unit="UNKN
     a = np.loadtxt(
         StringIO("\n".join(lines)), delimiter=sep, dtype=np.longdouble, ndmin=2
     )
-    if a.shape[1] != 7 or not np.isfinite(a[:, 0]).all():
+    if (not has_header and a.shape[1] not in (7, 8)) or (
+        has_header and a.shape[1] != len(first)
+    ):
+        raise ValueError("数据与列定义不一致")
+    if not has_header and a.shape[1] == 8:
+        counter_index = 7
+    counters = a[:, counter_index] if counter_index is not None else None
+    a = a[:, order]
+    if not np.isfinite(a[:, 0]).all():
         raise ValueError("需要七列数值及有限时间戳")
     times = np.asarray(a[:, 0] - a[0, 0], dtype=float)
     unit = time_unit
     note = "手动指定"
-    if unit == "auto":
+    if unit in ("auto", "auto_fast"):
+        slow, fast = (5000, 32000) if unit == "auto_fast" else (50, 5000)
         unit = header_unit
         note = "表头"
         if not unit:
@@ -388,17 +472,39 @@ def read_text(raw, name, time_unit="auto", gyro_unit="UNKNOWN", accel_unit="UNKN
             positive = interval[interval > 0]
             med = np.median(positive) if positive.size else 0
             opts = [
-                k for k, v in TIME_UNITS.items() if med and 50 <= 1 / (med * v) <= 5000
+                k
+                for k, v in TIME_UNITS.items()
+                if med and slow <= 1 / (med * v) <= fast
             ]
             if len(opts) != 1:
                 raise ValueError(
                     "时间戳单位不确定，请在导入设置中明确选择 s/ms/us/ns 后重试"
                 )
             unit = opts[0]
-            note = "根据 50–5000 Hz 范围推断，可在导入设置中更改后重新导入"
+            note = f"根据 {slow}–{fast} Hz 范围推断，可在导入设置中更改后重新导入"
     if unit not in TIME_UNITS:
         raise ValueError("不支持的时间戳单位")
     times *= TIME_UNITS[unit]
+    source_t = None
+    clock = "文件 timestamp"
+    if clock_mode not in ("source", "counter", "odr"):
+        raise ValueError("未知文本时钟模式")
+    if clock_mode != "source":
+        if nominal_hz is None or not np.isfinite(nominal_hz) or nominal_hz <= 0:
+            raise ValueError("重建时间轴需要正的设备采样率 Hz")
+        source_t = times
+        if clock_mode == "counter":
+            if (
+                counters is None
+                or not np.isfinite(counters).all()
+                or np.any(counters != np.floor(counters))
+            ):
+                raise ValueError("需要整数 counter 列")
+            times = np.asarray(counters - counters[0], dtype=float) / nominal_hz
+            clock = f"设备 counter / {nominal_hz:g} Hz"
+        else:
+            times = np.arange(len(times)) / nominal_hz
+            clock = f"行序号 / {nominal_hz:g} Hz（假设无缺样）"
     tracks = []
     for kind, idx, source, valid_units in [
         (
@@ -433,7 +539,9 @@ def read_text(raw, name, time_unit="auto", gyro_unit="UNKNOWN", accel_unit="UNKN
                     out,
                     times[valid],
                     xyz[valid],
-                    "文件 timestamp",
+                    clock,
+                    nominal_dt=1 / nominal_hz if source_t is not None else 0.0,
+                    source_t=source_t[valid] if source_t is not None else None,
                     invalid=int((~valid).sum()),
                     invalid_boundaries=np.flatnonzero(
                         np.diff(np.flatnonzero(valid)) > 1
@@ -441,7 +549,7 @@ def read_text(raw, name, time_unit="auto", gyro_unit="UNKNOWN", accel_unit="UNKN
                     + 1,
                 )
             )
-    origin = Decimal(lines[0].split(sep)[0]) * Decimal(str(TIME_UNITS[unit]))
+    origin = Decimal(lines[0].split(sep)[order[0]]) * Decimal(str(TIME_UNITS[unit]))
     return Recording(
         name,
         tracks,

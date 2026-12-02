@@ -18,6 +18,9 @@ def write_example(path, fs, duration, frequency, order):
     if order:
         sos = signal.butter(order, 80, fs=fs, output="sos")
         xyz = signal.sosfilt(sos, xyz, axis=0)
+    # Common mechanical input, independent readout noise in each measurement.
+    readout = np.random.default_rng(91307 + order)
+    xyz += readout.normal(0, 0.006, xyz.shape)
     np.savetxt(
         path,
         np.column_stack([t, xyz]),
