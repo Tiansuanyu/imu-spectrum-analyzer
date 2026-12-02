@@ -10,6 +10,7 @@ const COLORS = [
 const $ = (id) => document.getElementById(id);
 const fmt = (v, d = 2) =>
   Number.isFinite(v) ? Number(v.toFixed(d)).toString() : "—";
+const binDigits = df => Number.isFinite(df) ? Math.min(8, Math.max(0, 1 - Math.floor(Math.log10(df)))) : 2;
 const esc = (v) =>
   String(v ?? "—").replace(
     /[&<>"']/g,
@@ -239,7 +240,7 @@ function specUpdate(i) {
       data,
     };
     if (p.frequency !== null) {
-      peaks.push(fmt(p.frequency) + " Hz");
+      peaks.push(fmt(p.frequency, binDigits(row.result.df)) + " Hz");
       if (p.frequency >= lo && p.frequency <= hi && scaled(p.value) !== null)
         s.markPoint = {
           silent: true,

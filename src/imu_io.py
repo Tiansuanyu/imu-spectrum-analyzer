@@ -9,7 +9,13 @@ import re
 import numpy as np
 from pyulog import ULog
 
-TOPICS = ("sensor_combined", "sensor_gyro_fifo", "sensor_accel_fifo")
+TOPICS = (
+    "sensor_combined",
+    "sensor_gyro_fifo",
+    "sensor_accel_fifo",
+    "vehicle_angular_velocity",
+    "vehicle_acceleration",
+)
 TIME_UNITS = {"s": 1.0, "ms": 1e-3, "us": 1e-6, "ns": 1e-9}
 
 
@@ -33,6 +39,13 @@ class Track:
         default_factory=lambda: np.empty(0, dtype=int)
     )
 
+    # Each accepted fit stores (first row, exclusive end, offset from source
+    # timestamp at first row, seconds per sample, max anchor residual in samples).
+    clock_fits: list = field(default_factory=list)
+    analysis_breaks: np.ndarray = field(default_factory=lambda: np.empty(0, dtype=int))
+    clipping: tuple = ()
+    clipping_source: str = ""
+
     def inspect(self):
         delta = np.diff(self.t)
         positive = delta[delta > 0]
@@ -44,11 +57,25 @@ class Track:
         irregular = (delta > 0) & ~gaps & (abs(delta - ref) > 0.20 * ref)
         self.breaks = np.flatnonzero((delta <= 0) | gaps | irregular) + 1
         self.breaks = np.union1d(self.breaks, self.invalid_boundaries)
+        self.analysis_breaks = self.breaks
+        if self.clock_fits:
+            keep = np.ones(len(self.t), dtype=bool)
+            for first, end, *_ in self.clock_fits:
+                keep[first + 1 : end] = False
+            edges = [
+                i for fit in self.clock_fits for i in fit[:2] if 0 < i < len(self.t)
+            ]
+            self.analysis_breaks = np.union1d(
+                self.breaks[keep[self.breaks]], np.array(edges, dtype=int)
+            )
         bounds = np.r_[0, self.breaks, len(self.t)]
         i = int(np.argmax(np.diff(bounds)))
         a, b = int(bounds[i]), int(bounds[i + 1] - 1)
         self.quality = dict(
             samples=len(self.t),
+            clock_fit_count=len(self.clock_fits),
+            clipping_source=self.clipping_source,
+            clipping_xyz=[len(a) for a in self.clipping] or None,
             invalid=self.invalid,
             fs=1 / median if median else None,
             reference_dt=ref,
@@ -114,6 +141,52 @@ def columns(data, names):
     return [data[n] for n in names]
 
 
+def fifo_clock_fits(stamps_us, counts, periods_us):
+    """Fit multi-sample packet runs whose anchors agree with a constant period."""
+    if len(counts) < 8 or not np.all(counts >= 2):
+        return []
+    ends = np.cumsum(counts) - 1
+    stamps = stamps_us.astype(float)
+    fits = []
+    # Estimate rate over several packets to suppress alternating IRQ jitter.
+    # Split a rate change before fitting; never infer a clock through a dropout.
+    for group in np.split(
+        np.arange(len(ends)), np.flatnonzero(np.diff(periods_us) != 0) + 1
+    ):
+        if len(group) < 8:
+            continue
+        k, t = ends[group], stamps[group]
+        rate = np.median((t[4:] - t[:-4]) / (k[4:] - k[:-4]))
+        if abs(rate / periods_us[group[0]] - 1) > 0.03:
+            continue
+        cuts = np.flatnonzero(abs(np.diff(t) / rate - np.diff(k)) >= 0.5) + 1
+        for packets in np.split(group, cuts):
+            if len(packets) < 8:
+                continue
+            x = ends[packets] - ends[packets[0]]
+            y = stamps[packets] - stamps[packets[0]]
+            xc, yc = x - x.mean(), y - y.mean()
+            period = np.dot(xc, yc) / np.dot(xc, xc)
+            if abs(period / periods_us[packets[0]] - 1) > 0.03:
+                continue
+            intercept = np.median(y - period * x)
+            residual = (y - intercept - period * x) / period
+            if np.ptp(residual) > 0.60 or np.max(abs(residual)) >= 0.45:
+                continue
+            a, b = packets[0], packets[-1]
+            offset = intercept + (counts[a] - 1) * (periods_us[a] - period)
+            fits.append(
+                (
+                    int(ends[a] + 1 - counts[a]),
+                    int(ends[b] + 1),
+                    float(offset * 1e-6),
+                    float(period * 1e-6),
+                    float(np.max(abs(residual))),
+                )
+            )
+    return fits
+
+
 def fifo_streams(data, topic, instance):
     stamp, dt, scale, count = columns(
         data, ["timestamp_sample", "dt", "scale", "samples"]
@@ -159,7 +232,8 @@ def fifo_streams(data, topic, instance):
         r, j = np.where(np.arange(axes[0].shape[1]) < count[rows, None])
         r = rows[r]
         t = stamp[r].astype(np.float64) - (count[r] - 1 - j) * dt[r]
-        xyz = np.column_stack([a[r, j] for a in axes]) * scale[r, None].astype(float)
+        raw_xyz = np.column_stack([a[r, j] for a in axes])
+        xyz = raw_xyz * scale[r, None].astype(float)
         yield Track(
             kind,
             topic,
@@ -170,6 +244,11 @@ def fifo_streams(data, topic, instance):
             xyz,
             "PX4 timestamp_sample − (samples−1−i)·dt",
             float(np.median(dt[r])) * 1e-6,
+            clock_fits=fifo_clock_fits(stamp[rows], count[rows], dt[rows]),
+            clipping=tuple(
+                np.flatnonzero((axis == -32768) | (axis == 32767)) for axis in raw_xyz.T
+            ),
+            clipping_source="FIFO int16 端值（疑似饱和）",
         )
 
 
@@ -188,6 +267,9 @@ def combined_streams(data, topic, instance):
             valid &= (offset != 2147483647) & (t > 0)
             clock += " + accelerometer_timestamp_relative"
         if valid.any():
+            flags = data.get(
+                "gyro_clipping" if kind == "gyro" else "accelerometer_clipping"
+            )
             yield Track(
                 kind,
                 topic,
@@ -197,10 +279,34 @@ def combined_streams(data, topic, instance):
                 t[valid] * 1e-6,
                 xyz[valid],
                 clock,
+                clipping=tuple(np.flatnonzero(flags[valid] & bit) for bit in (1, 2, 4))
+                if flags is not None
+                else (),
+                clipping_source="PX4 积分周期削波标志" if flags is not None else "",
                 invalid=int((~valid).sum()),
                 invalid_boundaries=np.flatnonzero(np.diff(np.flatnonzero(valid)) > 1)
                 + 1,
             )
+
+
+def vehicle_streams(data, topic, instance):
+    stamp, *axes = columns(data, ["timestamp_sample", *(f"xyz[{i}]" for i in range(3))])
+    xyz = np.column_stack(axes)
+    valid = (stamp > 0) & np.isfinite(xyz).all(axis=1)
+    if valid.any():
+        gyro = topic == "vehicle_angular_velocity"
+        yield Track(
+            "gyro" if gyro else "accel",
+            topic,
+            instance,
+            "UNKNOWN",
+            "rad/s" if gyro else "m/s²",
+            stamp[valid].astype(float) * 1e-6,
+            xyz[valid],
+            "PX4 " + topic + ".timestamp_sample",
+            invalid=int((~valid).sum()),
+            invalid_boundaries=np.flatnonzero(np.diff(np.flatnonzero(valid)) > 1) + 1,
+        )
 
 
 def read_ulog(raw, name):
@@ -218,7 +324,12 @@ def read_ulog(raw, name):
                     )
             continue
         try:
-            reader = combined_streams if item.name == TOPICS[0] else fifo_streams
+            if item.name == "sensor_combined":
+                reader = combined_streams
+            elif item.name.endswith("_fifo"):
+                reader = fifo_streams
+            else:
+                reader = vehicle_streams
             parsed = list(reader(item.data, item.name, item.multi_id))
             if not parsed:
                 raise ValueError("没有有效样本")

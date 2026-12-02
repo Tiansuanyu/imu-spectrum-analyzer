@@ -82,7 +82,11 @@ class ShortWindowTests(unittest.TestCase):
         powers = []
         for t, fs in zip(ts, [400, 380]):
             f, y = signal.welch(tone(t, 50), fs, window="hann", nperseg=128)
-            powers.append(np.interp(r["freq"], f, y))
+            centers = np.asarray(r["freq"])
+            dest = np.r_[0, (centers[:-1] + centers[1:]) / 2, r["upper_hz"]]
+            source = np.r_[0, (f[:-1] + f[1:]) / 2, fs / 2]
+            cumulative = np.r_[0, np.cumsum(y) * f[1]]
+            powers.append(np.diff(np.interp(dest, source, cumulative)) / r["df"])
         np.testing.assert_allclose(r["values"][0], np.mean(powers, axis=0), atol=1e-14)
 
     def test_auto_joint_length(self):
@@ -174,6 +178,12 @@ class ShortWindowTests(unittest.TestCase):
             <= {t.topic for t in tracks}
         )
         for t in tracks:
+            if t.topic not in {
+                "sensor_gyro_fifo",
+                "sensor_accel_fifo",
+                "sensor_combined",
+            }:
+                continue  # These are the three topics supported by the historical release.
             old = ref.estimate(t, 30, 60, "welch", 1024, 0.5)
             new = estimate(t, 30, 60, "welch", 1024, 0.5, "strict")
             for field in ("used", "windows", "selected", "resampled", "used_range"):

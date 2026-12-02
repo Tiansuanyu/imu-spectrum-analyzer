@@ -189,6 +189,18 @@ def check_browser(root, output):
         assert page.evaluate(
             "state.rows.every(r=>r.result.nperseg===512 && Math.abs(r.result.df-400/512)<1e-6)"
         )
+        expect(page.locator("#support")).to_contain_text("90%")
+        assert page.evaluate(
+            "state.rows.every(r=>r.result.freq instanceof Float64Array)"
+        )
+        page.select_option("#lengthMode", "stable")
+        wait_ready(page)
+        assert page.evaluate(
+            "state.rows.every(r=>r.result.windows>=8 && r.result.nperseg===128)"
+        )
+        before = page.evaluate("window.spectrumRequests")
+        page.evaluate("Promise.all(Array.from({length:12},()=>calculate()))")
+        assert page.evaluate("window.spectrumRequests") - before == 2
         page.select_option("#lengthMode", "1024")
         wait_ready(page)
         expect(page.locator("#warnings")).to_contain_text("当前 N=1024")
@@ -284,6 +296,9 @@ def check_browser(root, output):
         assert all(
             80 <= float(r["frequency_hz"]) <= 130
             and r["window"] == "Hann"
+            and abs(float(r["asd"]) ** 2 - float(r["value_linear"])) < 1e-12
+            and r["asd_unit"].endswith("/√Hz")
+            and 3.8 < float(r["effective_dof"]) < 4
             and r["length_mode"] == "auto"
             and int(r["nperseg"]) == 512
             and int(r["windows"]) == 2
@@ -293,7 +308,10 @@ def check_browser(root, output):
         with (output / "peaks.csv").open(encoding="utf-8-sig") as f:
             peaks = list(csv.DictReader(f))
         assert len(peaks) == 12 and all(
-            abs(float(r["peak_hz"]) - 108.5) < 0.4 for r in peaks
+            abs(float(r["peak_hz"]) - 108.5) < 0.4
+            and float(r["band_rms"]) > 0
+            and r["band_complete"] == "true"
+            for r in peaks
         )
         assert len(json.loads((output / "integrity.json").read_text())["files"]) == 3
         assert (output / "spectrum.png").read_bytes()[:8] == b"\x89PNG\r\n\x1a\n"
@@ -309,6 +327,29 @@ def check_browser(root, output):
         page.locator("#spectra").evaluate("e=>e.scrollIntoView()")
         page.locator("#spectra").screenshot(path=str(output / "spectra.png"))
         page.locator("#waveform").screenshot(path=str(output / "waveform.png"))
+
+        # The same bytes + units share a Python recording. Removing one copy
+        # keeps the other usable; releasing the final copy clears its waves.
+        duplicate_file = (
+            Path(__file__).resolve().parents[1] / "examples/01_Baseline.csv"
+        )
+        page.get_by_text("文本导入设置", exact=True).click()
+        page.select_option("#gu", "rad/s")
+        page.select_option("#au", "m/s²")
+        page.select_option("#tu", "s")
+        drop(page, [duplicate_file])
+        page.wait_for_function(
+            "state.sets.length===4 && !busy && state.sets[0].id===state.sets[3].id"
+        )
+        for count in (3, 2, 1, 0):
+            page.click("#removeSet")
+            page.wait_for_function("n=>state.sets.length===n && !busy", arg=count)
+        expect(page.locator("#csv")).to_be_disabled()
+        expect(page.locator("#removeSet")).to_be_disabled()
+        assert page.evaluate("!waveCache.size && !state.rows.length")
+        drop(page, [Path(__file__).resolve().parents[1] / "examples/01_Baseline.csv"])
+        wait_ready(page)
+        assert page.evaluate("state.rows.length===2")
 
         page.goto(root)
         fixture = output / "multi-instance.ulg"

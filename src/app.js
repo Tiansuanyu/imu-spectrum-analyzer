@@ -41,7 +41,16 @@ function addRecording(data, label) {
 function renderSources() {
   $("count").textContent = state.sets.length + " 个文件";
   const ds = active();
-  if (!ds) return;
+  $("removeSet").disabled = !ds || importsInProgress > 0;
+  if (!ds) {
+    for (const id of ["active", "gyro", "accel", "rename", "offset"]) {
+      $(id).value = "";
+      $(id).disabled = true;
+      if ($(id).tagName === "SELECT") $(id).replaceChildren();
+    }
+    for (const id of ["rates", "summary", "timemeta", "quality"]) $(id).textContent = "";
+    return;
+  }
   for (const id of ["active", "rename", "offset", "gyro", "accel"])
     $(id).disabled = false;
   $("active").replaceChildren(
@@ -80,7 +89,7 @@ function renderSources() {
         q.samples +
         " 点 · " +
         q.gaps +
-        " 个缺口"
+        " 个源时钟长间隔"
       );
     })
     .filter(Boolean)
@@ -94,7 +103,9 @@ function renderSources() {
     " s · " +
     ds.tracks.length +
     " 组三轴通道" +
-    (ds.format === "ULG" ? "" : " · " + ds.notes[0]);
+    (ds.format === "ULG" ? "" : " · " + ds.notes[0]) +
+    (["gyro", "accel"].some(k => trackFor(ds, k)?.topic === "sensor_combined")
+      ? " · sensor_combined 为积分周期平均输出，高频振动可能混叠。" : "");
   $("timemeta").textContent = ds.label + " · " + ds.origin;
   $("quality").innerHTML = state.sets
     .map(
@@ -113,9 +124,10 @@ function renderSources() {
             "有效点 / 无效行",
             "间隔中位数折算 / FIFO 标称 Hz",
             "中位 / 最小 / 最大 Δt (ms)",
-            "缺口 / 不规则",
+            "源时钟长间隔 / 不规则",
             "重复 / 倒退",
             "最长连续区间 (s) / 点数",
+            "削波记录 X/Y/Z（全文件）",
             "源时间",
           ],
           s.tracks.map((t) => {
@@ -131,6 +143,7 @@ function renderSources() {
               q.gaps + " / " + q.irregular,
               q.duplicates + " / " + q.backwards,
               q.longest.map((v) => fmt(v, 4)).join("–") + " / " + q.longest_n,
+              q.clipping_xyz ? q.clipping_xyz.join("/") + " · " + q.clipping_source : "无相关字段",
               t.clock,
             ];
           }),
@@ -195,13 +208,14 @@ function readParams() {
     start: state.time[0],
     end: state.time[1],
     method: $("method").value,
+    min_windows: length === "stable" ? 8 : 2,
     nperseg:
-      length === "auto"
+      length === "auto" || length === "stable"
         ? "auto"
         : length === "custom"
           ? $("nperseg").valueAsNumber
           : Number(length),
-    strategy: $("method").value === "fft" ? "strict" : $("strategy").value,
+    strategy: $("strategy").value,
     overlap: Number($("overlap").value),
     target: $("target").valueAsNumber,
     radius: $("radius").valueAsNumber,
@@ -298,6 +312,7 @@ function sameSupport(row, reference) {
   return a.segments.every((part, i) => {
     const other = b.segments[i];
     return (
+      part.clock_model === other.clock_model && part.resampled === other.resampled &&
       part.windows === other.windows &&
       part.used === other.used &&
       Math.abs(part.fs - other.fs) <= other.fs * 1e-3 &&
@@ -332,7 +347,7 @@ function warnings() {
     if (good.length > 1 && good.some((r) => !sameSupport(r, good[0])))
       msgs.push(
         kind +
-          " 的分段长度、频率网格或有效采样时段不同，不能作严格同条件消融。",
+          " 的分段长度、频率网格、时钟处理或有效采样时段不同，不能作严格同条件消融。",
       );
     for (const r of rows) {
       if (r.result.error)
@@ -341,6 +356,10 @@ function warnings() {
         msgs.push(
           r.ds.label + " · " + kind + "：仅 1 个 Welch 窗，谱估计稳定性有限。",
         );
+      if (r.result.clipping_xyz?.some(count => count > 0))
+        msgs.push(r.ds.label + " · " + kind + "：采用的样本含" + r.track.quality.clipping_source + "，谐波可能受影响。");
+      if (r.result.windows > 1 && r.result.windows < 8 && state.params.method === "welch")
+        msgs.push(kind + " 平均窗较少，峰与背景的差值易受随机波动影响。");
       if (
         r.result.freq &&
         state.ranges
@@ -368,7 +387,7 @@ function refreshResults() {
   const ns = [...new Set(visible.map((r) => r.result.nperseg))];
   const lengthText =
     p?.nperseg === "auto"
-      ? "自动" + (ns.length ? " N=" + ns.join("/") : "")
+      ? (p.min_windows === 8 ? "自动（优先平均）" : "自动") + (ns.length ? " N=" + ns.join("/") : "")
       : "N=" + p?.nperseg;
   $("specmeta").textContent = p
     ? (p.method === "fft"
@@ -403,7 +422,11 @@ function refreshResults() {
       " · Δf " +
       fmt(v.df, 3) +
       " Hz · " +
-      (v.resampled ? "已重采样" : "原采样");
+      (v.resampled ? "已重采样" : "原采样") +
+      (v.segments.some(part => part.clock_model === "fifo_anchor_fit") ? " · FIFO 包锚点拟合" : "") +
+      (v.edof ? " · 有效自由度 " + fmt(v.edof, 1) : "") +
+      (v.psd_ci90_factors ? " · 白噪声内部固定频点 90% 区间 ×" +
+        v.psd_ci90_factors.map(x => fmt(x, 2)).join("–") : "");
     if (!summaries.has(stats)) summaries.set(stats, []);
     summaries.get(stats).push(r.ds.label + " " + r.track.kind);
   }
@@ -417,7 +440,10 @@ function refreshResults() {
       fmt(p.target) +
       " ± " +
       fmt(p.radius) +
-      " Hz · 数值按线性单位导出"
+      " Hz · " + (p.method === "welch"
+        ? "比较同一频带的振动量请看频带 RMS。主瓣 RMS 含峰附近五个频点的信号与噪声。"
+        : "FFT 显示频点的峰值幅度；偏离频点的正弦幅值可能偏低。") +
+      " 突出度是峰与局部背景中位数的比值，随机噪声也可产生局部峰。"
     : "峰值与相邻频带的中位背景比较";
   state.viewNotes = [];
   for (let i = 0; i < 6; i++) {
@@ -481,24 +507,26 @@ function renderTables() {
     [
       "方案",
       "轴",
-      "峰频 / Hz",
-      "峰值",
+      "峰所在频点 / Hz",
+      state.params?.method === "fft" ? "频点幅值（峰值）" : "峰处 PSD",
       "背景中位数",
       "线性单位",
       "突出度 / dB",
+      ...(state.params?.method === "welch" ? ["目标频带 RMS", "峰主瓣 RMS", "RMS 单位"] : []),
       "背景频带 / Hz",
       "说明",
     ],
     peakRows().map(([r, i, p]) => [
       r.ds.label,
       AXES[i],
-      fmt(p.frequency, 4),
+      fmt(p.frequency, binDigits(r.result.df)),
       p.value?.toPrecision(5),
       p.background?.toPrecision(5),
       measure(r.track.unit, state.params.method),
-      fmt(p.prominence_db),
+      fmt(p.prominence_db, 1),
+      ...(state.params?.method === "welch" ? [p.band_rms?.toPrecision(4), p.lobe_rms?.toPrecision(4), r.track.unit] : []),
       bandsText(p),
-      p.reason || "",
+      [p.reason, p.band_rms != null && !p.band_complete ? "目标频带仅部分覆盖" : ""].filter(Boolean).join(" · "),
     ]),
   );
 }
@@ -532,6 +560,13 @@ async function activate(index, first = false) {
     [$("start").value, $("end").value] = state.time;
   }
   await Promise.all([loadWaves(), calculate()]);
+}
+let importsInProgress = 0;
+async function importing(fn) {
+  importsInProgress++;
+  $("removeSet").disabled = true;
+  try { await fn(); }
+  finally { importsInProgress--; $("removeSet").disabled = importsInProgress > 0 || !active(); }
 }
 async function upload(files) {
   if (!files.length) return;
@@ -591,6 +626,7 @@ function exportCsv(peak) {
     "view_hi_hz",
     "linear_unit",
     "display_scale",
+    "auto_target_windows", "effective_dof", "psd_ci90_factor_low", "psd_ci90_factor_high",
     "strategy", "length_mode", "used_segments", "used_duration_s", "df_hz", "min_segment_fs_hz",
   ];
   const extra = peak
@@ -603,9 +639,10 @@ function exportCsv(peak) {
         "prominence_db",
         "background_bands_hz",
         "background_bins",
+        "band_power", "band_rms", "band_complete", "peak_lobe_rms", "rms_unit",
         "status",
       ]
-    : ["frequency_hz", "value_linear", "value_display"];
+    : ["frequency_hz", "value_linear", "value_display", "asd", "asd_unit"];
   const lines = [[...header, ...extra].join(",") + "\r\n"];
   for (const [r, i, k] of peakRows()) {
     const v = r.result,
@@ -635,6 +672,7 @@ function exportCsv(peak) {
           ...state.ranges[i],
           measure(r.track.unit, p.method),
           $("scale").value,
+          p.method === "welch" && p.nperseg === "auto" ? p.min_windows : "", v.edof, ...(v.psd_ci90_factors || [null, null]),
           p.strategy, p.method === "fft" ? "" : p.nperseg === "auto" ? "auto" : "manual",
           v.used_segments, v.used_duration, v.df, v.fs_min,
         ]
@@ -652,6 +690,7 @@ function exportCsv(peak) {
             k.prominence_db,
             bandsText(k),
             k.background_bins,
+            k.band_power, k.band_rms, k.band_rms == null ? null : k.band_complete, k.lobe_rms, p.method === "welch" ? r.track.unit : "",
             k.reason,
           ]
             .map(csvCell)
@@ -668,7 +707,7 @@ function exportCsv(peak) {
         j++
       ) {
         const y = v.values[i % 3][j];
-        lines.push(prefix + [v.freq[j], y, scaled(y) ?? ""].join(",") + "\r\n");
+        lines.push(prefix + [v.freq[j], y, scaled(y) ?? "", p.method === "welch" ? Math.sqrt(y) : "", p.method === "welch" ? csvCell(r.track.unit + "/√Hz") : ""].join(",") + "\r\n");
       }
     }
   }
@@ -838,7 +877,7 @@ function init() {
   initCharts();
   updateOutputs();
   renderTables();
-  $("demo").onclick = async () => {
+  $("demo").onclick = () => importing(async () => {
     try {
       const first = !state.sets.length,
         index = state.sets.length;
@@ -857,8 +896,8 @@ function init() {
     } catch (e) {
       message(e.message);
     }
-  };
-  $("files").onchange = (e) => upload([...e.target.files]);
+  });
+  $("files").onchange = (e) => importing(() => upload([...e.target.files]));
   const drop = $("drop");
   drop.onkeydown = (e) => {
     if (e.key === "Enter" || e.key === " ") {
@@ -874,7 +913,16 @@ function init() {
   drop.ondrop = (e) => {
     e.preventDefault();
     drop.classList.remove("over");
-    upload([...e.dataTransfer.files]);
+    const files = [...e.dataTransfer.files];
+    importing(() => upload(files));
+  };
+  $("removeSet").onclick = async () => {
+    const [removed] = state.sets.splice(state.active, 1);
+    if (!state.sets.some(ds => ds.id === removed.id)) {
+      for (const key of waveCache.keys()) if (key.startsWith(removed.id + "/")) waveCache.delete(key);
+      runTask("forget", {id: removed.id}).catch(e => message(e.message));
+    }
+    await activate(Math.max(0, Math.min(state.active, state.sets.length - 1)), !state.sets.length);
   };
   $("active").onchange = () => activate(Number($("active").value));
   $("rename").onchange = () => {
@@ -919,7 +967,7 @@ function init() {
   for (const id of ["method", "lengthMode", "nperseg", "strategy", "overlap", "target", "radius"])
     $(id).onchange = () => {
       const fft = $("method").value === "fft";
-      $("lengthMode").disabled = $("overlap").disabled = $("strategy").disabled = fft;
+      $("lengthMode").disabled = $("overlap").disabled = fft;
       $("customLength").hidden = fft || $("lengthMode").value !== "custom";
       calculate();
     };

@@ -30,7 +30,19 @@ async function handle({id, action, payload}) {
     } else if (action === "wave") {
       result = engine.wave(payload.id, payload.key, JSON.stringify(payload.bounds));
     } else if (action === "spectrum") {
-      result = engine.spectrum(JSON.stringify(payload));
+      const proxy = engine.spectrum(JSON.stringify(payload), true);
+      try {
+        const rows = proxy.toJs({dict_converter: Object.fromEntries, create_pyproxies: false});
+        const transfers = rows.flatMap(({result}) => result.freq ?
+          [result.freq, ...result.values].map(array => array.buffer) : []);
+        postMessage({id, value: rows}, transfers);
+      } finally {
+        proxy.destroy();
+      }
+      return;
+    } else if (action === "forget") {
+      engine.forget(payload.id);
+      result = "null";
     } else {
       throw Error("未知的分析请求");
     }

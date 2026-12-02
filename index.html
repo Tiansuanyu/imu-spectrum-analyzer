@@ -77,6 +77,7 @@
           <div class="panel sources">
             <div class="sectionhead">
               <h2>数据源</h2>
+              <button id="removeSet" disabled>移除当前数据集</button>
               <span id="count" class="meta">0 个文件</span>
             </div>
             <div class="controls">
@@ -162,6 +163,7 @@
             ><label
               >Welch 分段长度<select id="lengthMode">
                 <option value="auto" selected>自动（推荐）</option>
+                <option value="stable">自动（优先平均 8 窗）</option>
                 <option>128</option><option>256</option><option>512</option>
                 <option>1024</option><option>2048</option>
                 <option value="custom">自定义</option>

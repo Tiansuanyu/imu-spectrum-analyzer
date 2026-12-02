@@ -5,6 +5,8 @@ import json
 from functools import lru_cache
 from pathlib import Path
 
+import numpy as np
+
 from imu_io import read_file
 from spectrum import automatic_length, continuous_runs, estimate, peak_stats, waveform
 
@@ -46,20 +48,33 @@ def wave(file_id, key, bounds):
 @lru_cache(maxsize=16)
 def cached_estimate(file_id, key, start, end, method, length, overlap, strategy):
     return estimate(
-        get_track(file_id, key), start, end, method, length, overlap, strategy
+        get_track(file_id, key),
+        start,
+        end,
+        method,
+        length,
+        overlap,
+        strategy,
+        arrays=True,
     )
 
 
 @lru_cache(maxsize=32)
-def preferred_length(file_id, key, start, end, overlap, strategy):
-    runs = continuous_runs(get_track(file_id, key), start, end)
+def preferred_length(file_id, key, start, end, overlap, strategy, min_windows=2):
+    runs = continuous_runs(get_track(file_id, key), start, end, strategy)
     lengths = [r.stop - r.start for r in runs]
     if max(lengths, default=0) >= 8:
-        return automatic_length(lengths, overlap, strategy)
+        return automatic_length(lengths, overlap, strategy, min_windows)
     return None
 
 
-def spectrum(params):
+def forget(file_id):
+    recordings.pop(file_id, None)
+    cached_estimate.cache_clear()
+    preferred_length.cache_clear()
+
+
+def spectrum(params, buffers=False):
     p = json.loads(params)
     rows = []
     strategy = p.get("strategy", "strict")
@@ -72,7 +87,13 @@ def spectrum(params):
         requests.append((item, track.kind, start, end))
         if p["method"] == "welch" and p["nperseg"] == "auto":
             n = preferred_length(
-                item["id"], item["key"], start, end, p["overlap"], strategy
+                item["id"],
+                item["key"],
+                start,
+                end,
+                p["overlap"],
+                strategy,
+                p.get("min_windows", 2),
             )
             if n is not None:
                 common[track.kind] = min(n, common.get(track.kind, n))
@@ -88,8 +109,23 @@ def spectrum(params):
             strategy,
         )
         peaks = [
-            peak_stats(result["freq"], axis, p["target"], p["radius"], p["method"])
+            peak_stats(
+                result["freq"],
+                axis,
+                p["target"],
+                p["radius"],
+                p["method"],
+                result["upper_hz"],
+            )
             for axis in result.get("values", ())
         ]
+        if "freq" in result:
+            arrays = [result["freq"], *result["values"]]
+            exported = (
+                [memoryview(np.ascontiguousarray(a)) for a in arrays]
+                if buffers
+                else [a.tolist() for a in arrays]
+            )
+            result = dict(result, freq=exported[0], values=exported[1:])
         rows.append(dict(id=item["id"], key=item["key"], result=result, peaks=peaks))
-    return json.dumps(rows, allow_nan=False)
+    return rows if buffers else json.dumps(rows, allow_nan=False)

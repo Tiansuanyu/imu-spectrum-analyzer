@@ -15,7 +15,29 @@ engineWorker.onerror = () => {
   for (const task of pending.values()) task.reject(engineFailure);
   pending.clear();
 };
+// Python is synchronous. Keep just the latest waiting spectrum request while
+// the current one finishes; imports and explicit releases stay ordered.
+let spectrumRunning = false;
+let nextSpectrum;
 function runTask(action, payload) {
+  if (action !== "spectrum") return postTask(action, payload);
+  return new Promise((resolve, reject) => {
+    nextSpectrum?.resolve([]);
+    nextSpectrum = {payload, resolve, reject};
+    if (!spectrumRunning) drainSpectra();
+  });
+}
+async function drainSpectra() {
+  spectrumRunning = true;
+  while (nextSpectrum) {
+    const task = nextSpectrum;
+    nextSpectrum = undefined;
+    try { task.resolve(await postTask("spectrum", task.payload)); }
+    catch (error) { task.reject(error); }
+  }
+  spectrumRunning = false;
+}
+function postTask(action, payload) {
   if (engineFailure) return Promise.reject(engineFailure);
   return new Promise((resolve, reject) => {
     const id = ++requestNumber;
