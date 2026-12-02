@@ -106,6 +106,18 @@ class Track:
             end=float(self.t.max()),
         )
 
+    @property
+    def frame(self):
+        if self.topic.endswith("_fifo"):
+            return "FRD 板系"
+        if self.topic in (
+            "sensor_combined",
+            "vehicle_angular_velocity",
+            "vehicle_acceleration",
+        ):
+            return "FRD 机体系"
+        return "UNKNOWN"
+
     def meta(self):
         return {
             k: getattr(self, k)
@@ -117,6 +129,7 @@ class Track:
                 "device",
                 "unit",
                 "clock",
+                "frame",
                 "quality",
             )
         }

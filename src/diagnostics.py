@@ -243,10 +243,12 @@ def stft(x, t, fs, n, hop, taper, detrend, band):
     groups = np.array_split(bins, min(180, len(bins)))
     # Row-wise FFT avoids a frames × n allocation on a large manual window.
     z = []
+    has_power = False
     for first in starts:
         _, p = signal.periodogram(
             x[first : first + n], fs=fs, window=taper, detrend=detrend
         )
+        has_power |= bool(np.any(p[bins] > 0))
         z.append(
             (
                 10
@@ -260,6 +262,8 @@ def stft(x, t, fs, n, hop, taper, detrend, band):
                 )
             ).tolist()
         )
+    if not has_power:
+        raise ValueError("所选 STFT 频带功率为零，没有可显示的能量。")
     centers = t[starts] + (n - 1) / (2 * fs)
     time_edges = np.r_[
         max(t[0], centers[0] - hop / (2 * fs)),

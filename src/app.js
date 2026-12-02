@@ -144,7 +144,7 @@ function renderSources() {
               q.duplicates + " / " + q.backwards,
               q.longest.map((v) => fmt(v, 4)).join("–") + " / " + q.longest_n,
               q.clipping_xyz ? q.clipping_xyz.join("/") + " · " + q.clipping_source : "无相关字段",
-              t.clock,
+              t.clock + " · " + t.frame,
             ];
           }),
         ) +
@@ -343,6 +343,7 @@ function warnings() {
       (rows.length > 1 && rows.some((r) => r.track.unit === "UNKNOWN"))
     )
       msgs.push(kind + " 单位不一致或未声明，幅值与 PSD 不宜直接比较。");
+    if (new Set(rows.map(r=>r.track.frame)).size > 1) msgs.push(kind + " 的来源坐标系不同，逐轴比较需核实轴对应关系。");
     const good = rows.filter((r) => r.result.freq);
     if (good.length && visible.length > good.length)
       msgs.push(kind + " 仅部分方案有频谱，比较不完整。");

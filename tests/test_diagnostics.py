@@ -53,6 +53,8 @@ class DiagnosticsTests(unittest.TestCase):
         t = np.arange(4096) / fs
         x = np.sin(2 * np.pi * np.where(t < 8, 32, 64) * t)
         h = stft(x, t, fs, 128, 64, "hann", "constant", (10, 90))
+        with self.assertRaisesRegex(ValueError, "功率为零"):
+            stft(np.zeros_like(x), t, fs, 128, 64, "hann", "constant", (10, 90))
         self.assertEqual(h["total_windows"], 63)
         self.assertEqual(h["freq"][np.argmax(h["db"][0])], 32)
         self.assertEqual(h["freq"][np.argmax(h["db"][-1])], 64)
